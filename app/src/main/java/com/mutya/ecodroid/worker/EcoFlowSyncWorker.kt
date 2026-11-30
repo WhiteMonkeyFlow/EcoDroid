@@ -7,6 +7,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -21,15 +22,23 @@ import com.mutya.ecodroid.notifications.BatteryNotificationHelper
 import com.mutya.ecodroid.widget.EcoFlowWidget
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ExecutionException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = syncMutex.withLock {
         try {
             val repository = SettingsRepository(applicationContext)
             val settings = repository.settings.first()
+            if (!settings.isMonitoringEnabled) {
+                cancelPeriodicIfDisabled(applicationContext)
+                EcoFlowWidget().updateAll(applicationContext)
+                return@withLock Result.success()
+            }
             if (settings.accessKey.isBlank() || settings.secretKey.isBlank() || settings.deviceSn.isBlank()) {
                 EcoFlowWidget().updateAll(applicationContext)
                 return@withLock Result.success()
@@ -53,7 +62,8 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
                 return@withLock Result.retry()
             }
             val currentSettings = repository.settings.first()
-            if (settings.accessKey != currentSettings.accessKey ||
+            if (!currentSettings.isMonitoringEnabled ||
+                settings.accessKey != currentSettings.accessKey ||
                 settings.secretKey != currentSettings.secretKey ||
                 settings.deviceSn != currentSettings.deviceSn ||
                 settings.apiHost != currentSettings.apiHost
@@ -74,6 +84,7 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
                     remainMinutes = status.remainTimeMinutes,
                 ),
             )
+            updateIntervalForStatus(applicationContext, settings, status)
             when (lowBatteryAction(currentSettings, status)) {
                 BatteryAlertAction.RESET -> repository.resetLowBatteryNotified()
                 BatteryAlertAction.NOTIFY -> {
@@ -95,27 +106,98 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
     companion object {
         private const val TAG = "EcoFlowSyncWorker"
         private const val PERIODIC_WORK_NAME = "ecoflow_periodic_sync"
+        private const val IMMEDIATE_WORK_TAG = "ecoflow_immediate_sync"
         private val syncMutex = Mutex()
+        private val scheduleMutex = Mutex()
         private val networkConstraint = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
-        fun schedulePeriodicSync(context: Context) {
-            val request = PeriodicWorkRequestBuilder<EcoFlowSyncWorker>(15, TimeUnit.MINUTES)
+        suspend fun schedulePeriodicSync(context: Context) = scheduleMutex.withLock {
+            val settings = SettingsRepository(context).settings.first()
+            if (settings.isMonitoringEnabled) {
+                enqueuePeriodic(context, settings.currentPollIntervalMinutes, ExistingPeriodicWorkPolicy.UPDATE)
+            }
+        }
+
+        suspend fun setMonitoringEnabled(context: Context, enabled: Boolean) = scheduleMutex.withLock {
+            val repository = SettingsRepository(context)
+            repository.setMonitoringEnabled(enabled)
+            val manager = WorkManager.getInstance(context.applicationContext)
+            if (enabled) {
+                repository.setCurrentPollIntervalMinutes(15L)
+                enqueuePeriodic(context, 15L, ExistingPeriodicWorkPolicy.UPDATE)
+                triggerImmediateSync(context)
+            } else {
+                manager.cancelUniqueWork(PERIODIC_WORK_NAME).awaitCompletion()
+                manager.cancelAllWorkByTag(IMMEDIATE_WORK_TAG).awaitCompletion()
+            }
+        }
+
+        suspend fun setAutoEcoIdleEnabled(context: Context, enabled: Boolean) = scheduleMutex.withLock {
+            val repository = SettingsRepository(context)
+            repository.setAutoEcoIdleEnabled(enabled)
+            val settings = repository.settings.first()
+            if (settings.isMonitoringEnabled) {
+                if (!enabled) {
+                    enqueuePeriodic(context, 15L, ExistingPeriodicWorkPolicy.UPDATE)
+                    repository.setCurrentPollIntervalMinutes(15L)
+                }
+                triggerImmediateSync(context)
+            }
+        }
+
+        private suspend fun cancelPeriodicIfDisabled(context: Context) = scheduleMutex.withLock {
+            if (!SettingsRepository(context).settings.first().isMonitoringEnabled) {
+                WorkManager.getInstance(context.applicationContext)
+                    .cancelUniqueWork(PERIODIC_WORK_NAME).awaitCompletion()
+            }
+        }
+
+        private suspend fun updateIntervalForStatus(context: Context, expected: UserSettings, status: EcoFlowStatus) =
+            scheduleMutex.withLock {
+                val repository = SettingsRepository(context)
+                val settings = repository.settings.first()
+                if (settings.isMonitoringEnabled && settings.accessKey == expected.accessKey &&
+                    settings.secretKey == expected.secretKey && settings.deviceSn == expected.deviceSn &&
+                    settings.apiHost == expected.apiHost
+                ) {
+                    val interval = pollIntervalForStatus(settings.autoEcoIdleEnabled, status)
+                    if (settings.currentPollIntervalMinutes != interval) {
+                        enqueuePeriodic(context, interval, ExistingPeriodicWorkPolicy.UPDATE)
+                        repository.setCurrentPollIntervalMinutes(interval)
+                    }
+                }
+            }
+
+        private suspend fun enqueuePeriodic(context: Context, interval: Long, policy: ExistingPeriodicWorkPolicy) {
+            val request = PeriodicWorkRequestBuilder<EcoFlowSyncWorker>(interval, TimeUnit.MINUTES)
                 .setConstraints(networkConstraint)
                 .build()
             WorkManager.getInstance(context.applicationContext)
-                .enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
+                .enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, policy, request).awaitCompletion()
         }
 
-        fun triggerImmediateSync(context: Context) {
+        suspend fun triggerImmediateSync(context: Context) {
             val request = OneTimeWorkRequestBuilder<EcoFlowSyncWorker>()
                 .setConstraints(networkConstraint)
+                .addTag(IMMEDIATE_WORK_TAG)
                 .build()
-            WorkManager.getInstance(context.applicationContext).enqueue(request)
+            WorkManager.getInstance(context.applicationContext).enqueue(request).awaitCompletion()
         }
     }
 }
+
+private suspend fun Operation.awaitCompletion() = withContext(Dispatchers.IO) {
+    try {
+        result.get()
+    } catch (exception: ExecutionException) {
+        throw IOException("WorkManager could not update the sync schedule", exception.cause ?: exception)
+    }
+}
+
+internal fun pollIntervalForStatus(autoEcoIdleEnabled: Boolean, status: EcoFlowStatus): Long =
+    if (autoEcoIdleEnabled && status.soc >= 98 && status.wattsInSum == 0 && status.wattsOutSum == 0) 60L else 15L
 
 internal enum class BatteryAlertAction { NOTIFY, RESET, NONE }
 

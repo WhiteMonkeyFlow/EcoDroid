@@ -22,6 +22,9 @@ data class UserSettings(
     val lowBatteryThreshold: Int = 20,
     val lowBatteryNotified: Boolean = false,
     val historyStartMillis: Long = 0,
+    val isMonitoringEnabled: Boolean = true,
+    val autoEcoIdleEnabled: Boolean = true,
+    val currentPollIntervalMinutes: Long = 15L,
 ) {
     companion object {
         const val DEFAULT_API_HOST = "https://api-e.ecoflow.com"
@@ -47,6 +50,9 @@ class SettingsRepository(context: Context) {
             lowBatteryThreshold = preferences[LOW_BATTERY_THRESHOLD] ?: 20,
             lowBatteryNotified = preferences[LOW_BATTERY_NOTIFIED] ?: false,
             historyStartMillis = preferences[HISTORY_START] ?: 0,
+            isMonitoringEnabled = preferences[MONITORING_ENABLED] ?: true,
+            autoEcoIdleEnabled = preferences[AUTO_ECO_IDLE_ENABLED] ?: true,
+            currentPollIntervalMinutes = preferences[POLL_INTERVAL] ?: 15L,
         )
     }
 
@@ -112,6 +118,19 @@ class SettingsRepository(context: Context) {
 
     suspend fun resetLowBatteryNotified() = setLowBatteryNotified(false)
 
+    suspend fun setMonitoringEnabled(enabled: Boolean) {
+        dataStore.edit { it[MONITORING_ENABLED] = enabled }
+    }
+
+    suspend fun setAutoEcoIdleEnabled(enabled: Boolean) {
+        dataStore.edit { it[AUTO_ECO_IDLE_ENABLED] = enabled }
+    }
+
+    suspend fun setCurrentPollIntervalMinutes(minutes: Long) {
+        require(minutes == 15L || minutes == 60L) { "Unsupported polling interval" }
+        dataStore.edit { it[POLL_INTERVAL] = minutes }
+    }
+
     suspend fun saveSyncStatus(status: EcoFlowStatus, expected: UserSettings): Boolean {
         var saved = false
         dataStore.edit { preferences ->
@@ -165,5 +184,8 @@ class SettingsRepository(context: Context) {
         val LAST_WATTS_OUT = intPreferencesKey("last_watts_out")
         val LAST_REMAINING = intPreferencesKey("last_remaining")
         val LAST_TEMPERATURE = intPreferencesKey("last_temperature")
+        val MONITORING_ENABLED = booleanPreferencesKey("monitoring_enabled")
+        val AUTO_ECO_IDLE_ENABLED = booleanPreferencesKey("auto_eco_idle_enabled")
+        val POLL_INTERVAL = longPreferencesKey("poll_interval_minutes")
     }
 }

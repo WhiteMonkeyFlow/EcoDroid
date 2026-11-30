@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +30,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -70,7 +73,10 @@ import com.mutya.ecodroid.data.BatteryRecord
 import com.mutya.ecodroid.data.SettingsRepository
 import com.mutya.ecodroid.data.SyncSnapshot
 import com.mutya.ecodroid.data.UserSettings
+import com.mutya.ecodroid.BuildConfig
 import com.mutya.ecodroid.network.EcoFlowApiClient
+import com.mutya.ecodroid.updater.AppUpdater
+import com.mutya.ecodroid.updater.InstallPermissionRequiredException
 import com.mutya.ecodroid.widget.EcoFlowWidget
 import com.mutya.ecodroid.worker.EcoFlowSyncWorker
 import java.io.IOException
@@ -79,6 +85,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -106,12 +113,16 @@ fun MainScreen() {
     val snackbar = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
-    LaunchedEffect(settings?.accessKey, settings?.secretKey, settings?.deviceSn, settings?.apiHost) {
+    LaunchedEffect(settings?.accessKey, settings?.secretKey, settings?.deviceSn, settings?.apiHost, settings?.isMonitoringEnabled) {
         val current = settings
-        if (current != null && current.accessKey.isNotBlank() &&
+        if (current != null && current.isMonitoringEnabled && current.accessKey.isNotBlank() &&
             current.secretKey.isNotBlank() && current.deviceSn.isNotBlank()
         ) {
-            EcoFlowSyncWorker.schedulePeriodicSync(context)
+            try {
+                EcoFlowSyncWorker.schedulePeriodicSync(context)
+            } catch (exception: IOException) {
+                snackbar.showSnackbar("Не удалось запланировать синхронизацию: ${exception.localizedMessage}")
+            }
         }
     }
 
@@ -135,7 +146,7 @@ fun MainScreen() {
                     CircularProgressIndicator()
                 }
             } else if (selectedTab == 0) {
-                StatusTab(currentSettings, snapshot, history, now)
+                StatusTab(currentSettings, snapshot, history, now, snackbar)
             } else {
                 SettingsTab(currentSettings, repository, snackbar)
             }
@@ -144,8 +155,15 @@ fun MainScreen() {
 }
 
 @Composable
-private fun StatusTab(settings: UserSettings, snapshot: SyncSnapshot, history: List<BatteryRecord>, now: Long) {
+private fun StatusTab(
+    settings: UserSettings,
+    snapshot: SyncSnapshot,
+    history: List<BatteryRecord>,
+    now: Long,
+    snackbar: SnackbarHostState,
+) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var periodDays by rememberSaveable { mutableIntStateOf(1) }
     val status = snapshot.lastStatus
     val records = remember(history, now, periodDays) {
@@ -160,6 +178,7 @@ private fun StatusTab(settings: UserSettings, snapshot: SyncSnapshot, history: L
                 Column(Modifier.weight(1f)) {
                     Text("RIVER PRO", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     val stateText = when {
+                        !settings.isMonitoringEnabled -> "На паузе"
                         settings.accessKey.isBlank() || settings.secretKey.isBlank() || settings.deviceSn.isBlank() ->
                             "Настройте подключение"
                         snapshot.online -> "●  В сети"
@@ -167,7 +186,18 @@ private fun StatusTab(settings: UserSettings, snapshot: SyncSnapshot, history: L
                     }
                     Text(stateText, color = if (snapshot.online) Mint else Muted, style = MaterialTheme.typography.bodySmall)
                 }
-                OutlinedButton(onClick = { EcoFlowSyncWorker.triggerImmediateSync(context) }) { Text("↻") }
+                OutlinedButton(
+                    enabled = settings.isMonitoringEnabled,
+                    onClick = {
+                        scope.launch {
+                            try {
+                                EcoFlowSyncWorker.triggerImmediateSync(context)
+                            } catch (exception: IOException) {
+                                snackbar.showSnackbar("Не удалось запустить синхронизацию: ${exception.localizedMessage}")
+                            }
+                        }
+                    },
+                ) { Text("↻") }
             }
             Spacer(Modifier.height(20.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -340,7 +370,9 @@ private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, 
                 onClick = {
                     update("Настройки сохранены") {
                         repository.updateCredentials(accessKey.trim(), secretKey.trim(), deviceSn.trim(), host)
-                        if (accessKey.isNotBlank() && secretKey.isNotBlank() && deviceSn.isNotBlank()) {
+                        if (repository.settings.first().isMonitoringEnabled &&
+                            accessKey.isNotBlank() && secretKey.isNotBlank() && deviceSn.isNotBlank()
+                        ) {
                             EcoFlowSyncWorker.schedulePeriodicSync(context)
                             EcoFlowSyncWorker.triggerImmediateSync(context)
                         }
@@ -368,6 +400,41 @@ private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, 
                     }
                 },
             ) { Text(if (testing) "Проверка..." else "Проверить подключение") }
+        }
+        DarkCard {
+            Text("Мониторинг и экономия батареи", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Фоновый мониторинг", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = settings.isMonitoringEnabled,
+                    onCheckedChange = { enabled -> update { EcoFlowSyncWorker.setMonitoringEnabled(context, enabled) } },
+                )
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Авто-пауза при полном заряде")
+                    Text(
+                        "Снижать частоту проверок до 1 раза в час при 98–100% в режиме ожидания",
+                        color = Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(
+                    checked = settings.autoEcoIdleEnabled,
+                    onCheckedChange = { enabled -> update { EcoFlowSyncWorker.setAutoEcoIdleEnabled(context, enabled) } },
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                when {
+                    !settings.isMonitoringEnabled -> "На паузе"
+                    settings.currentPollIntervalMinutes == 60L -> "Режим ожидания: 1 раз в час"
+                    else -> "Интервал: 15 мин"
+                },
+                color = Mint,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         DarkCard {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -416,6 +483,106 @@ private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, 
                     }
                 }
             }) { Text("Настроить") }
+        }
+        UpdateCard(snackbar)
+    }
+}
+
+@Composable
+private fun UpdateCard(snackbar: SnackbarHostState) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val updater = remember { AppUpdater() }
+    var updating by remember { mutableStateOf(false) }
+    var progress by remember { mutableIntStateOf(-1) }
+    var awaitingPermission by rememberSaveable { mutableStateOf(false) }
+
+    fun installDownloaded() {
+        scope.launch {
+            try {
+                updater.installDownloadedApk(context)
+            } catch (exception: IOException) {
+                snackbar.showSnackbar("Не удалось установить обновление: ${exception.localizedMessage}")
+            } catch (exception: InstallPermissionRequiredException) {
+                snackbar.showSnackbar("Разрешите установку из этого источника")
+            } catch (exception: ActivityNotFoundException) {
+                snackbar.showSnackbar("Установщик приложений недоступен")
+            } catch (exception: SecurityException) {
+                snackbar.showSnackbar("Установка приложений запрещена")
+            }
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (awaitingPermission) {
+            awaitingPermission = false
+            if (context.packageManager.canRequestPackageInstalls()) {
+                installDownloaded()
+            } else {
+                scope.launch { snackbar.showSnackbar("Разрешение на установку не предоставлено") }
+            }
+        }
+    }
+
+    DarkCard {
+        Text("Обновление приложения", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text("Текущая версия: ${BuildConfig.VERSION_NAME}", color = Muted)
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            enabled = !updating && !awaitingPermission,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                updating = true
+                progress = -1
+                scope.launch {
+                    try {
+                        val update = updater.checkForUpdate()
+                        if (update == null) {
+                            snackbar.showSnackbar("Установлена последняя версия")
+                        } else {
+                            updater.downloadAndInstallApk(context, update) { progress = it }
+                        }
+                    } catch (exception: InstallPermissionRequiredException) {
+                        try {
+                            awaitingPermission = true
+                            permissionLauncher.launch(
+                                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                                    .setData(Uri.parse("package:${context.packageName}")),
+                            )
+                        } catch (error: ActivityNotFoundException) {
+                            awaitingPermission = false
+                            snackbar.showSnackbar("Настройки установки недоступны")
+                        } catch (error: SecurityException) {
+                            awaitingPermission = false
+                            snackbar.showSnackbar("Не удалось открыть настройки установки")
+                        }
+                    } catch (exception: IOException) {
+                        snackbar.showSnackbar("Ошибка обновления: ${exception.localizedMessage}")
+                    } catch (exception: IllegalArgumentException) {
+                        snackbar.showSnackbar("Некорректный выпуск: ${exception.localizedMessage}")
+                    } catch (exception: ActivityNotFoundException) {
+                        snackbar.showSnackbar("Установщик приложений недоступен")
+                    } catch (exception: SecurityException) {
+                        snackbar.showSnackbar("Установка приложений запрещена")
+                    } finally {
+                        updating = false
+                    }
+                }
+            },
+        ) {
+            if (updating) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+            }
+            Text(if (updating) "Проверка и загрузка..." else "Проверить обновления")
+        }
+        if (updating) {
+            if (progress < 0) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                Text("$progress%", color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
         }
     }
 }

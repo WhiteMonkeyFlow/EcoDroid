@@ -14,8 +14,25 @@ android {
         applicationId = "com.mutya.ecodroid"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionName = "1.0.$versionCode"
+    }
+
+    val signingFile = System.getenv("ECODROID_KEYSTORE_FILE")
+    if (!signingFile.isNullOrBlank()) {
+        signingConfigs {
+            create("ci") {
+                storeFile = file(signingFile)
+                storePassword = requireNotNull(System.getenv("ECODROID_KEYSTORE_PASSWORD"))
+                keyAlias = requireNotNull(System.getenv("ECODROID_KEY_ALIAS"))
+                keyPassword = requireNotNull(System.getenv("ECODROID_KEY_PASSWORD"))
+            }
+        }
+        buildTypes {
+            getByName("debug") {
+                signingConfig = signingConfigs.getByName("ci")
+            }
+        }
     }
 
     compileOptions {
@@ -29,6 +46,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

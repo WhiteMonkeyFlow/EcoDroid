@@ -26,7 +26,12 @@ disabled to avoid backing up credentials.
 Enter and save credentials in Settings to start network-constrained periodic
 sync and an immediate refresh. The widget refresh button also requests a sync.
 WorkManager's 15-minute interval is a minimum, not a guarantee: Android can
-delay work, even when battery optimization is disabled. The app requests
+delay work, even when battery optimization is disabled. Monitoring can be
+paused in Settings. Auto eco mode switches to hourly polling when the station
+is at least 98% charged and both input and output are zero; the next successful
+poll switches back to 15 minutes when the station is active. Activity that
+starts between hourly polls is not detected until the next poll.
+The app requests
 notification permission on Android 13+; blocked notifications do not mark an
 alert as delivered.
 The optional battery-optimization exemption uses a restricted permission;
@@ -39,3 +44,34 @@ The dashboard's average output is the arithmetic mean of displayed samples.
 The last-discharge summary uses the most recent consecutive samples with zero
 input and positive output, within the last seven days. Changing device or host
 starts a new visible history without deleting older database records.
+
+## GitHub Releases and in-app updates
+
+The workflow builds a **debuggable** APK and publishes `EcoDroid.apk` on the
+`latest` release for `main`. Debuggable builds are intended for trusted,
+personal use, not production distribution. Repository Actions must be
+allowed to create releases. Workflow runs on other branches build an artifact
+with an ephemeral debug key but do not publish it or use signing secrets.
+
+Android requires every update to have the same signing certificate as the
+installed APK. Create and securely retain one Android signing keystore outside
+the repository, then configure these GitHub Actions repository secrets:
+
+* `ECODROID_KEYSTORE_BASE64` — base64-encoded keystore file.
+* `ECODROID_KEYSTORE_PASSWORD` — keystore password.
+* `ECODROID_KEY_ALIAS` — signing key alias.
+* `ECODROID_KEY_PASSWORD` — signing key password.
+
+For example, create a keystore with `keytool -genkeypair` and encode it with
+`base64 -w 0` on Linux. Do not commit the keystore or secrets. CI fails
+explicitly when signing secrets are missing. Keep the same keystore for all
+future builds; losing it prevents updates of installed copies. A locally built
+APK signed by the default debug key generally cannot be updated by the CI
+release key; switching keys requires uninstalling the old app and loses its
+local data.
+
+The Settings update button checks the GitHub release, downloads the APK to
+private cache, and verifies its package, newer version and signing certificate.
+Android prompts for permission to install from this source and still requires
+the user to confirm installation. GitHub API rate limits and network errors are
+shown in the app. `REQUEST_INSTALL_PACKAGES` is subject to Google Play policy.

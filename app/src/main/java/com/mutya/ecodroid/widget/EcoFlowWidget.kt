@@ -41,6 +41,7 @@ import com.mutya.ecodroid.data.UserSettings
 import com.mutya.ecodroid.worker.EcoFlowSyncWorker
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.flow.first
 
 class EcoFlowWidget : GlanceAppWidget() {
     override val sizeMode = SizeMode.Exact
@@ -90,11 +91,15 @@ private fun WidgetContent(settings: UserSettings?, snapshot: SyncSnapshot) {
                 style = widgetText(13, Color.LightGray, true),
             )
             Spacer(modifier = GlanceModifier.defaultWeight())
+            if (settings != null && !settings.isMonitoringEnabled) {
+                Text("На паузе", style = widgetText(8, Color(0xFF9CA3AF)))
+            }
         } else {
+            val currentSettings = requireNotNull(settings)
             Text("${status.soc}%", style = widgetText(if (compact) 24 else 32, Color.White, true), maxLines = 1)
             val barWidth = (LocalSize.current.width.value - 20).coerceAtLeast(0f)
             val barDrawable = when {
-                status.soc <= settings!!.lowBatteryThreshold -> R.drawable.widget_bar_red
+                status.soc <= currentSettings.lowBatteryThreshold -> R.drawable.widget_bar_red
                 status.soc > 50 -> R.drawable.widget_bar_green
                 else -> R.drawable.widget_bar_amber
             }
@@ -131,7 +136,12 @@ private fun WidgetContent(settings: UserSettings?, snapshot: SyncSnapshot) {
             val label = if (status.wattsInSum > 0) "Зарядится через $time" else "⏱ $time"
             Text(label, style = widgetText(if (compact) 7 else 9, Color.White), maxLines = 1)
             val updated = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(status.updatedAtMillis))
-            Text("обновлено $updated", style = widgetText(8, Color(0xFF9CA3AF)), maxLines = 1)
+            val footer = when {
+                !currentSettings.isMonitoringEnabled -> "На паузе"
+                currentSettings.currentPollIntervalMinutes == 60L -> "обновлено $updated • эко (1ч)"
+                else -> "обновлено $updated"
+            }
+            Text(footer, style = widgetText(if (compact) 7 else 8, Color(0xFF9CA3AF)), maxLines = 1)
         }
     }
 }
@@ -148,6 +158,8 @@ class RefreshWidgetAction : ActionCallback {
         glanceId: GlanceId,
         parameters: androidx.glance.action.ActionParameters,
     ) {
-        EcoFlowSyncWorker.triggerImmediateSync(context)
+        if (SettingsRepository(context).settings.first().isMonitoringEnabled) {
+            EcoFlowSyncWorker.triggerImmediateSync(context)
+        }
     }
 }

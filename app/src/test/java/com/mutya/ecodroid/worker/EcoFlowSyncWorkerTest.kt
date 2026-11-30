@@ -9,6 +9,16 @@ class EcoFlowSyncWorkerTest {
     private val status = EcoFlowStatus(20, 0, 100, 30, null, true, 1L)
 
     @Test
+    fun hourlyPollingRequiresFullIdleAndEcoMode() {
+        val idle = status.copy(soc = 98, wattsInSum = 0, wattsOutSum = 0)
+        assertEquals(60L, pollIntervalForStatus(true, idle))
+        assertEquals(15L, pollIntervalForStatus(false, idle))
+        assertEquals(15L, pollIntervalForStatus(true, idle.copy(soc = 97)))
+        assertEquals(15L, pollIntervalForStatus(true, idle.copy(wattsInSum = 1)))
+        assertEquals(15L, pollIntervalForStatus(true, idle.copy(wattsOutSum = 1)))
+    }
+
+    @Test
     fun alertsOnlyAtOrBelowThresholdWhenDischargingAndNotAlreadyNotified() {
         val settings = UserSettings()
         assertEquals(BatteryAlertAction.NOTIFY, lowBatteryAction(settings, status))
