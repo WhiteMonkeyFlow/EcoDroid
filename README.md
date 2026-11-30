@@ -47,9 +47,9 @@ starts a new visible history without deleting older database records.
 
 ## GitHub Releases and in-app updates
 
-The workflow builds a **debuggable** APK and publishes `EcoDroid.apk` on the
-`latest` release for `main`. Debuggable builds are intended for trusted,
-personal use, not production distribution. Repository Actions must be
+The workflow builds a **debuggable** APK and, when signing is configured,
+publishes `EcoDroid.apk` on the `latest` release for `main`. Debuggable builds
+are intended for trusted, personal use, not production distribution. Repository Actions must be
 allowed to create releases. Workflow runs on other branches build an artifact
 with an ephemeral debug key but do not publish it or use signing secrets.
 
@@ -63,9 +63,10 @@ the repository, then configure these GitHub Actions repository secrets:
 * `ECODROID_KEY_PASSWORD` — signing key password.
 
 For example, create a keystore with `keytool -genkeypair` and encode it with
-`base64 -w 0` on Linux. Do not commit the keystore or secrets. CI fails
-explicitly when signing secrets are missing. Keep the same keystore for all
-future builds; losing it prevents updates of installed copies. A locally built
+`base64 -w 0` on Linux. Do not commit the keystore or secrets. If any signing
+secret is missing, CI warns and builds a debug-key artifact without publishing
+a release. Keep the same keystore for all future builds; losing it prevents
+updates of installed copies. A locally built
 APK signed by the default debug key generally cannot be updated by the CI
 release key; switching keys requires uninstalling the old app and loses its
 local data.

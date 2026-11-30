@@ -22,11 +22,28 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;34.0.0'
+      - name: Check release signing configuration
+        id: signing
+        if: github.ref == 'refs/heads/main'
+        env:
+          ECODROID_KEYSTORE_BASE64: ${{ secrets.ECODROID_KEYSTORE_BASE64 }}
+          ECODROID_KEYSTORE_PASSWORD: ${{ secrets.ECODROID_KEYSTORE_PASSWORD }}
+          ECODROID_KEY_ALIAS: ${{ secrets.ECODROID_KEY_ALIAS }}
+          ECODROID_KEY_PASSWORD: ${{ secrets.ECODROID_KEY_PASSWORD }}
+        run: |
+          for name in ECODROID_KEYSTORE_BASE64 ECODROID_KEYSTORE_PASSWORD ECODROID_KEY_ALIAS ECODROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::warning::Release signing secrets are incomplete; building a debug artifact without publishing a release."
+              echo "available=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "available=true" >> "$GITHUB_OUTPUT"
       - name: Build debug APK
-        if: github.ref != 'refs/heads/main'
+        if: steps.signing.outputs.available != 'true'
         run: ./gradlew assembleDebug
       - name: Build signed debug APK
-        if: github.ref == 'refs/heads/main'
+        if: steps.signing.outputs.available == 'true'
         env:
           ECODROID_KEYSTORE_BASE64: ${{ secrets.ECODROID_KEYSTORE_BASE64 }}
           ECODROID_KEYSTORE_PASSWORD: ${{ secrets.ECODROID_KEYSTORE_PASSWORD }}
@@ -51,10 +68,10 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
       - name: Prepare release APK
-        if: github.ref == 'refs/heads/main'
+        if: steps.signing.outputs.available == 'true'
         run: cp app/build/outputs/apk/debug/app-debug.apk EcoDroid.apk
       - name: Publish latest release
-        if: github.ref == 'refs/heads/main'
+        if: steps.signing.outputs.available == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
