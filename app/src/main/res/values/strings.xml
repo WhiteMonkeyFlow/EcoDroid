@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">EcoDroid</string>
+    <string name="low_battery_channel">Low battery alerts</string>
+    <string name="remaining_hours_minutes">%1$d ч %2$d мин</string>
+    <string name="remaining_minutes">%1$d мин</string>
+    <string name="low_battery_notification">EcoFlow: заряд %1$d%% (осталось ~%2$s при нагрузке %3$dW)</string>
+</resources>
