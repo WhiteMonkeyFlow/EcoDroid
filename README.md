@@ -64,9 +64,10 @@ the repository, then configure these GitHub Actions repository secrets:
 
 For example, create a keystore with `keytool -genkeypair` and encode it with
 `base64 -w 0` on Linux. Do not commit the keystore or secrets. If any signing
-secret is missing, CI warns and builds a debug-key artifact without publishing
-a release. Keep the same keystore for all future builds; losing it prevents
-updates of installed copies. A locally built
+secret is missing or the keystore secret is invalid Base64, CI warns and builds
+a debug-key artifact without publishing a release. Re-encode the original
+keystore and update the secret if it is invalid. Keep the same keystore for
+all future builds; losing it prevents updates of installed copies. A locally built
 APK signed by the default debug key generally cannot be updated by the CI
 release key; switching keys requires uninstalling the old app and loses its
 local data.
