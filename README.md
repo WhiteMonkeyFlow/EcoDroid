@@ -31,9 +31,12 @@ paused in Settings. Auto eco mode switches to hourly polling when the station
 is at least 98% charged and both input and output are zero; the next successful
 poll switches back to 15 minutes when the station is active. Activity that
 starts between hourly polls is not detected until the next poll.
-The app requests
-notification permission on Android 13+; blocked notifications do not mark an
-alert as delivered.
+The app requests notification permission on Android 13+; blocked low-battery
+notifications do not mark that alert as delivered. Grid power alerts are independently configurable and
+report changes in input power after the first valid reading. A zero-input,
+zero-output reading at 98% charge or above is treated as standby and does not
+change the remembered grid state. Grid transitions observed while alerts are
+disabled or blocked are not replayed later.
 The optional battery-optimization exemption uses a restricted permission;
 review Google Play's policy before distributing the app there.
 

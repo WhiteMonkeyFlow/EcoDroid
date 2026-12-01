@@ -460,6 +460,20 @@ private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, 
                 Text("5%", color = Muted, style = MaterialTheme.typography.labelSmall)
                 Text("50%", color = Muted, style = MaterialTheme.typography.labelSmall)
             }
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Уведомления о наличии света", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Сообщать, когда пропадает или появляется входное питание (IN Вт)",
+                        color = Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(checked = settings.powerGridNotifyEnabled, onCheckedChange = { enabled ->
+                    update { repository.setPowerGridNotifyEnabled(enabled) }
+                })
+            }
         }
         DarkCard {
             Text("Оптимизация батареи", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)

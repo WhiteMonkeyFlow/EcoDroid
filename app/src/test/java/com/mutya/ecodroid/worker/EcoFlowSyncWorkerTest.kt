@@ -3,6 +3,7 @@ package com.mutya.ecodroid.worker
 import com.mutya.ecodroid.data.UserSettings
 import com.mutya.ecodroid.network.EcoFlowStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class EcoFlowSyncWorkerTest {
@@ -16,6 +17,28 @@ class EcoFlowSyncWorkerTest {
         assertEquals(15L, pollIntervalForStatus(true, idle.copy(soc = 97)))
         assertEquals(15L, pollIntervalForStatus(true, idle.copy(wattsInSum = 1)))
         assertEquals(15L, pollIntervalForStatus(true, idle.copy(wattsOutSum = 1)))
+    }
+
+    @Test
+    fun gridStateIgnoresOnlyFullBatteryZeroLoadStandby() {
+        val standby = status.copy(soc = 98, wattsInSum = 0, wattsOutSum = 0)
+        assertNull(gridOnlineForStatus(standby))
+        assertNull(gridOnlineForStatus(standby.copy(soc = 100)))
+        assertEquals(false, gridOnlineForStatus(standby.copy(soc = 97)))
+        assertEquals(false, gridOnlineForStatus(standby.copy(wattsOutSum = 1)))
+        assertEquals(true, gridOnlineForStatus(standby.copy(wattsInSum = 1)))
+    }
+
+    @Test
+    fun gridAlertsRequireAnEnabledRealTransition() {
+        assertEquals(GridAlertAction.NONE, gridAlertAction(true, null, false))
+        assertEquals(GridAlertAction.NONE, gridAlertAction(true, null, true))
+        assertEquals(GridAlertAction.NONE, gridAlertAction(true, true, true))
+        assertEquals(GridAlertAction.NONE, gridAlertAction(true, false, false))
+        assertEquals(GridAlertAction.NONE, gridAlertAction(false, true, false))
+        assertEquals(GridAlertAction.NONE, gridAlertAction(false, false, true))
+        assertEquals(GridAlertAction.LOST, gridAlertAction(true, true, false))
+        assertEquals(GridAlertAction.RESTORED, gridAlertAction(true, false, true))
     }
 
     @Test

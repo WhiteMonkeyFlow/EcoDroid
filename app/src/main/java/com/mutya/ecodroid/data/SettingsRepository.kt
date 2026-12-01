@@ -19,6 +19,8 @@ data class UserSettings(
     val deviceSn: String = "",
     val apiHost: String = DEFAULT_API_HOST,
     val notificationsEnabled: Boolean = true,
+    val powerGridNotifyEnabled: Boolean = true,
+    val lastKnownGridOnline: Boolean? = null,
     val lowBatteryThreshold: Int = 20,
     val lowBatteryNotified: Boolean = false,
     val historyStartMillis: Long = 0,
@@ -37,6 +39,11 @@ data class SyncSnapshot(
     val online: Boolean = false,
 )
 
+data class GridStateUpdate(
+    val previousOnline: Boolean?,
+    val notificationsEnabled: Boolean,
+)
+
 class SettingsRepository(context: Context) {
     private val dataStore = context.applicationContext.settingsDataStore
 
@@ -47,6 +54,8 @@ class SettingsRepository(context: Context) {
             deviceSn = preferences[DEVICE_SN] ?: "",
             apiHost = preferences[API_HOST] ?: UserSettings.DEFAULT_API_HOST,
             notificationsEnabled = preferences[NOTIFICATIONS_ENABLED] ?: true,
+            powerGridNotifyEnabled = preferences[POWER_GRID_NOTIFY_ENABLED] ?: true,
+            lastKnownGridOnline = preferences[LAST_KNOWN_GRID_ONLINE],
             lowBatteryThreshold = preferences[LOW_BATTERY_THRESHOLD] ?: 20,
             lowBatteryNotified = preferences[LOW_BATTERY_NOTIFIED] ?: false,
             historyStartMillis = preferences[HISTORY_START] ?: 0,
@@ -93,6 +102,7 @@ class SettingsRepository(context: Context) {
                 preferences[ACCESS_KEY] != accessKey || preferences[SECRET_KEY] != secretKey
             ) {
                 preferences[LOW_BATTERY_NOTIFIED] = false
+                preferences.remove(LAST_KNOWN_GRID_ONLINE)
                 preferences.remove(LAST_UPDATED)
                 preferences[LAST_ONLINE] = false
             }
@@ -105,6 +115,29 @@ class SettingsRepository(context: Context) {
 
     suspend fun setNotificationsEnabled(enabled: Boolean) {
         dataStore.edit { it[NOTIFICATIONS_ENABLED] = enabled }
+    }
+
+    suspend fun setPowerGridNotifyEnabled(enabled: Boolean) {
+        dataStore.edit { it[POWER_GRID_NOTIFY_ENABLED] = enabled }
+    }
+
+    suspend fun updateGridState(online: Boolean, expected: UserSettings): GridStateUpdate? {
+        var update: GridStateUpdate? = null
+        dataStore.edit { preferences ->
+            if ((preferences[MONITORING_ENABLED] ?: true) &&
+                preferences[ACCESS_KEY] == expected.accessKey &&
+                preferences[SECRET_KEY] == expected.secretKey &&
+                preferences[DEVICE_SN] == expected.deviceSn &&
+                preferences[API_HOST] == expected.apiHost
+            ) {
+                update = GridStateUpdate(
+                    previousOnline = preferences[LAST_KNOWN_GRID_ONLINE],
+                    notificationsEnabled = preferences[POWER_GRID_NOTIFY_ENABLED] ?: true,
+                )
+                preferences[LAST_KNOWN_GRID_ONLINE] = online
+            }
+        }
+        return update
     }
 
     suspend fun setLowBatteryThreshold(threshold: Int) {
@@ -174,6 +207,8 @@ class SettingsRepository(context: Context) {
         val DEVICE_SN = stringPreferencesKey("device_sn")
         val API_HOST = stringPreferencesKey("api_host")
         val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
+        val POWER_GRID_NOTIFY_ENABLED = booleanPreferencesKey("power_grid_notify_enabled")
+        val LAST_KNOWN_GRID_ONLINE = booleanPreferencesKey("last_known_grid_online")
         val LOW_BATTERY_THRESHOLD = intPreferencesKey("low_battery_threshold")
         val LOW_BATTERY_NOTIFIED = booleanPreferencesKey("low_battery_notified")
         val LAST_ONLINE = booleanPreferencesKey("last_online")

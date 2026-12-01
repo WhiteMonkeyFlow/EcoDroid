@@ -4,4 +4,9 @@
     <string name="remaining_hours_minutes">%1$d ч %2$d мин</string>
     <string name="remaining_minutes">%1$d мин</string>
     <string name="low_battery_notification">EcoFlow: заряд %1$d%% (осталось ~%2$s при нагрузке %3$dW)</string>
+    <string name="grid_power_channel">Уведомления о наличии света</string>
+    <string name="grid_power_lost_title">⚡ Свет пропал</string>
+    <string name="grid_power_lost">Входное питание 0 Вт. Станция перешла на батарею (%1$d%%, нагрузка %2$d Вт).</string>
+    <string name="grid_power_restored_title">🔌 Свет дали</string>
+    <string name="grid_power_restored">Появилось питание (%1$d Вт). Заряд батареи: %2$d%%.</string>
 </resources>

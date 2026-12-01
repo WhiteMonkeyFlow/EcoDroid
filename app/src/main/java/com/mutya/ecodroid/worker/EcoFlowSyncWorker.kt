@@ -19,6 +19,7 @@ import com.mutya.ecodroid.data.UserSettings
 import com.mutya.ecodroid.network.EcoFlowApiClient
 import com.mutya.ecodroid.network.EcoFlowStatus
 import com.mutya.ecodroid.notifications.BatteryNotificationHelper
+import com.mutya.ecodroid.notifications.GridPowerNotificationHelper
 import com.mutya.ecodroid.widget.EcoFlowWidget
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -74,6 +75,19 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             if (!repository.saveSyncStatus(status, settings)) {
                 Log.i(TAG, "EcoFlow settings changed during sync; discarding stale data")
                 return@withLock Result.success()
+            }
+            val isGridOnline = gridOnlineForStatus(status)
+            if (isGridOnline != null) {
+                val gridUpdate = repository.updateGridState(isGridOnline, settings)
+                if (gridUpdate == null) {
+                    Log.i(TAG, "EcoFlow settings changed during sync; discarding stale data")
+                    return@withLock Result.success()
+                }
+                when (gridAlertAction(gridUpdate.notificationsEnabled, gridUpdate.previousOnline, isGridOnline)) {
+                    GridAlertAction.LOST -> GridPowerNotificationHelper(applicationContext).show(status, false)
+                    GridAlertAction.RESTORED -> GridPowerNotificationHelper(applicationContext).show(status, true)
+                    GridAlertAction.NONE -> Unit
+                }
             }
             BatteryHistoryDb.getInstance(applicationContext).batteryHistoryDao().recordAndPrune(
                 BatteryRecord(
@@ -196,8 +210,23 @@ private suspend fun Operation.awaitCompletion() = withContext(Dispatchers.IO) {
     }
 }
 
+private fun isFullBatteryStandby(status: EcoFlowStatus): Boolean =
+    status.soc >= 98 && status.wattsInSum == 0 && status.wattsOutSum == 0
+
 internal fun pollIntervalForStatus(autoEcoIdleEnabled: Boolean, status: EcoFlowStatus): Long =
-    if (autoEcoIdleEnabled && status.soc >= 98 && status.wattsInSum == 0 && status.wattsOutSum == 0) 60L else 15L
+    if (autoEcoIdleEnabled && isFullBatteryStandby(status)) 60L else 15L
+
+internal fun gridOnlineForStatus(status: EcoFlowStatus): Boolean? =
+    if (isFullBatteryStandby(status)) null else status.wattsInSum > 0
+
+internal enum class GridAlertAction { LOST, RESTORED, NONE }
+
+internal fun gridAlertAction(enabled: Boolean, previousOnline: Boolean?, online: Boolean): GridAlertAction =
+    when {
+        !enabled || previousOnline == null || previousOnline == online -> GridAlertAction.NONE
+        online -> GridAlertAction.RESTORED
+        else -> GridAlertAction.LOST
+    }
 
 internal enum class BatteryAlertAction { NOTIFY, RESET, NONE }
 
