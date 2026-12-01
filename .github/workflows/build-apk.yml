@@ -38,6 +38,11 @@ jobs:
               exit 0
             fi
           done
+          if ! printf '%s' "$ECODROID_KEYSTORE_BASE64" | base64 --decode > /dev/null 2>&1; then
+            echo "::warning::ECODROID_KEYSTORE_BASE64 is invalid; building a debug artifact without publishing a release. Re-encode the keystore and update the secret."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "available=true" >> "$GITHUB_OUTPUT"
       - name: Build debug APK
         if: steps.signing.outputs.available != 'true'
