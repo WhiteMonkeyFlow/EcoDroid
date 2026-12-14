@@ -68,12 +68,19 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.appwidget.updateAll
+import com.mutya.ecodroid.BuildConfig
+import com.mutya.ecodroid.ble.BleConnectionPhase
+import com.mutya.ecodroid.ble.BleConnectionState
+import com.mutya.ecodroid.ble.DiscoveredEcoFlowDevice
+import com.mutya.ecodroid.ble.EcoFlowAccountClient
+import com.mutya.ecodroid.ble.EcoFlowBleMonitorService
+import com.mutya.ecodroid.ble.EcoFlowBlePermissions
 import com.mutya.ecodroid.data.BatteryHistoryDb
 import com.mutya.ecodroid.data.BatteryRecord
+import com.mutya.ecodroid.data.ConnectionMode
 import com.mutya.ecodroid.data.SettingsRepository
 import com.mutya.ecodroid.data.SyncSnapshot
 import com.mutya.ecodroid.data.UserSettings
-import com.mutya.ecodroid.BuildConfig
 import com.mutya.ecodroid.network.EcoFlowApiClient
 import com.mutya.ecodroid.updater.AppUpdater
 import com.mutya.ecodroid.updater.InstallPermissionRequiredException
@@ -98,6 +105,7 @@ fun MainScreen() {
     val dao = remember(context) { BatteryHistoryDb.getInstance(context).batteryHistoryDao() }
     val settings by repository.settings.collectAsState(initial = null)
     val snapshot by repository.syncSnapshot.collectAsState(initial = SyncSnapshot())
+    val bleState by EcoFlowBleMonitorService.connectionState.collectAsState()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -113,17 +121,23 @@ fun MainScreen() {
     val snackbar = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
-    LaunchedEffect(settings?.accessKey, settings?.secretKey, settings?.deviceSn, settings?.apiHost, settings?.isMonitoringEnabled) {
-        val current = settings
-        if (current != null && current.isMonitoringEnabled && current.accessKey.isNotBlank() &&
-            current.secretKey.isNotBlank() && current.deviceSn.isNotBlank()
-        ) {
-            try {
-                EcoFlowSyncWorker.schedulePeriodicSync(context)
-            } catch (exception: IOException) {
-                snackbar.showSnackbar("Не удалось запланировать синхронизацию: ${exception.localizedMessage}")
-            }
+    LaunchedEffect(
+        settings?.accessKey,
+        settings?.secretKey,
+        settings?.deviceSn,
+        settings?.apiHost,
+        settings?.connectionMode,
+        settings?.bleDeviceAddress,
+        settings?.bleUserId,
+        settings?.isMonitoringEnabled,
+    ) {
+        val current = settings ?: return@LaunchedEffect
+        try {
+            EcoFlowSyncWorker.schedulePeriodicSync(context)
+        } catch (exception: IOException) {
+            snackbar.showSnackbar("Не удалось запланировать синхронизацию: ${exception.localizedMessage}")
         }
+        EcoFlowBleMonitorService.syncServiceState(context, current)
     }
 
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { padding ->
@@ -146,9 +160,9 @@ fun MainScreen() {
                     CircularProgressIndicator()
                 }
             } else if (selectedTab == 0) {
-                StatusTab(currentSettings, snapshot, history, now, snackbar)
+                StatusTab(currentSettings, snapshot, bleState, history, now, snackbar)
             } else {
-                SettingsTab(currentSettings, repository, snackbar)
+                SettingsTab(currentSettings, bleState, repository, snackbar)
             }
         }
     }
@@ -158,6 +172,7 @@ fun MainScreen() {
 private fun StatusTab(
     settings: UserSettings,
     snapshot: SyncSnapshot,
+    bleState: BleConnectionState,
     history: List<BatteryRecord>,
     now: Long,
     snackbar: SnackbarHostState,
@@ -176,22 +191,26 @@ private fun StatusTab(
         DarkCard {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("RIVER PRO", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    val stateText = when {
-                        !settings.isMonitoringEnabled -> "На паузе"
-                        settings.accessKey.isBlank() || settings.secretKey.isBlank() || settings.deviceSn.isBlank() ->
-                            "Настройте подключение"
-                        snapshot.online -> "●  В сети"
-                        else -> "⚠  Не в сети"
-                    }
-                    Text(stateText, color = if (snapshot.online) Mint else Muted, style = MaterialTheme.typography.bodySmall)
+                    val title = settings.bleDeviceName.ifBlank { "RIVER 2 PRO" }
+                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    val (stateText, isPositive) = statusLabel(settings, snapshot, bleState)
+                    Text(stateText, color = if (isPositive) Mint else Muted, style = MaterialTheme.typography.bodySmall)
                 }
                 OutlinedButton(
                     enabled = settings.isMonitoringEnabled,
                     onClick = {
                         scope.launch {
                             try {
-                                EcoFlowSyncWorker.triggerImmediateSync(context)
+                                if (settings.usesBle && settings.isBleConfigured) {
+                                    if (!EcoFlowBlePermissions.hasAll(context)) {
+                                        snackbar.showSnackbar("Выдайте разрешения Bluetooth в разделе Настройки")
+                                    } else {
+                                        EcoFlowBleMonitorService.syncServiceState(context, settings, reconnect = true)
+                                    }
+                                }
+                                if (settings.usesCloud && settings.isCloudConfigured) {
+                                    EcoFlowSyncWorker.triggerImmediateSync(context)
+                                }
                             } catch (exception: IOException) {
                                 snackbar.showSnackbar("Не удалось запустить синхронизацию: ${exception.localizedMessage}")
                             }
@@ -310,21 +329,91 @@ internal fun lastDischargeDrain(records: List<BatteryRecord>): Int? {
     return if (discharge.isEmpty()) null else (discharge.last().soc - discharge.first().soc).coerceAtLeast(0)
 }
 
+private fun statusLabel(
+    settings: UserSettings,
+    snapshot: SyncSnapshot,
+    bleState: BleConnectionState,
+): Pair<String, Boolean> {
+    if (!settings.isMonitoringEnabled) return "На паузе" to false
+    if (!settings.isConfiguredForCurrentMode) return "Настройте подключение" to false
+    if (settings.usesBle && settings.isBleConfigured) {
+        when (bleState.phase) {
+            BleConnectionPhase.CONNECTED -> return "●  BLE подключено" to true
+            BleConnectionPhase.SCANNING -> return "Поиск по Bluetooth…" to false
+            BleConnectionPhase.CONNECTING -> return "Подключение по BLE…" to false
+            BleConnectionPhase.HANDSHAKING -> return "Авторизация BLE…" to false
+            BleConnectionPhase.NO_PERMISSION -> return "⚠  Нет разрешений Bluetooth" to false
+            BleConnectionPhase.BLUETOOTH_OFF -> return "⚠  Bluetooth выключен" to false
+            BleConnectionPhase.AUTH_REJECTED -> return "⚠  Неверный EcoFlow User ID" to false
+            BleConnectionPhase.OUT_OF_RANGE -> {
+                if (settings.usesCloud && settings.isCloudConfigured && snapshot.online) {
+                    return "●  В сети (Cloud API)" to true
+                }
+                return "⚠  Вне зоны Bluetooth" to false
+            }
+            BleConnectionPhase.STOPPED -> Unit
+        }
+    }
+    return if (snapshot.online) "●  В сети (API)" to true else "⚠  Не в сети" to false
+}
+
 @Composable
-private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, snackbar: SnackbarHostState) {
+private fun SettingsTab(
+    settings: UserSettings,
+    bleState: BleConnectionState,
+    repository: SettingsRepository,
+    snackbar: SnackbarHostState,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var accessKey by rememberSaveable { mutableStateOf(settings.accessKey) }
     var secretKey by rememberSaveable { mutableStateOf(settings.secretKey) }
     var deviceSn by rememberSaveable { mutableStateOf(settings.deviceSn) }
     var host by rememberSaveable { mutableStateOf(settings.apiHost) }
+    var bleAddress by rememberSaveable { mutableStateOf(settings.bleDeviceAddress) }
+    var bleName by rememberSaveable { mutableStateOf(settings.bleDeviceName) }
+    var bleUserId by rememberSaveable { mutableStateOf(settings.bleUserId) }
     var threshold by remember { mutableFloatStateOf(settings.lowBatteryThreshold.toFloat()) }
     var testing by remember { mutableStateOf(false) }
-    LaunchedEffect(settings.accessKey, settings.secretKey, settings.deviceSn, settings.apiHost) {
+
+    var hasBlePermissions by remember { mutableStateOf(EcoFlowBlePermissions.hasAll(context)) }
+    var scanningBle by remember { mutableStateOf(false) }
+    var discoveredDevices by remember { mutableStateOf<List<DiscoveredEcoFlowDevice>>(emptyList()) }
+
+    var showLoginLookup by rememberSaveable { mutableStateOf(false) }
+    var loginEmail by rememberSaveable { mutableStateOf("") }
+    var loginPassword by remember { mutableStateOf("") }
+    var fetchingUserId by remember { mutableStateOf(false) }
+
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        hasBlePermissions = EcoFlowBlePermissions.hasAll(context)
+        if (hasBlePermissions) {
+            scope.launch {
+                EcoFlowBleMonitorService.syncServiceState(context, repository.settings.first(), reconnect = true)
+            }
+        } else {
+            scope.launch { snackbar.showSnackbar("Для BLE нужны разрешения Bluetooth") }
+        }
+    }
+
+    LaunchedEffect(
+        settings.accessKey,
+        settings.secretKey,
+        settings.deviceSn,
+        settings.apiHost,
+        settings.bleDeviceAddress,
+        settings.bleDeviceName,
+        settings.bleUserId,
+    ) {
         accessKey = settings.accessKey
         secretKey = settings.secretKey
         deviceSn = settings.deviceSn
         host = settings.apiHost
+        bleAddress = settings.bleDeviceAddress
+        bleName = settings.bleDeviceName
+        bleUserId = settings.bleUserId
     }
     LaunchedEffect(settings.lowBatteryThreshold) { threshold = settings.lowBatteryThreshold.toFloat() }
 
@@ -347,59 +436,312 @@ private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, 
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         DarkCard {
-            Text("Подключение", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Text("Данные EcoFlow Open API", color = Muted, style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(16.dp))
-            OutlinedTextField(accessKey, { accessKey = it }, Modifier.fillMaxWidth(), label = { Text("AccessKey") }, singleLine = true)
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(
-                secretKey, { secretKey = it }, Modifier.fillMaxWidth(), label = { Text("SecretKey") },
-                singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            Text("Режим подключения", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                "Bluetooth работает локально без API-ключей, Cloud API — через сервер EcoFlow, Авто — оба канала",
+                color = Muted,
+                style = MaterialTheme.typography.bodySmall,
             )
-            Spacer(Modifier.height(10.dp))
-            OutlinedTextField(deviceSn, { deviceSn = it }, Modifier.fillMaxWidth(), label = { Text("Device SN") }, singleLine = true)
             Spacer(Modifier.height(12.dp))
-            Text("API Host", style = MaterialTheme.typography.labelLarge)
-            Column {
-                FilterChip(selected = host == UserSettings.DEFAULT_API_HOST, onClick = { host = UserSettings.DEFAULT_API_HOST }, label = { Text("api-e.ecoflow.com") })
-                FilterChip(selected = host == UserSettings.GLOBAL_API_HOST, onClick = { host = UserSettings.GLOBAL_API_HOST }, label = { Text("api.ecoflow.com") })
-            }
-            Button(
-                modifier = Modifier.fillMaxWidth(),
-                onClick = {
-                    update("Настройки сохранены") {
-                        repository.updateCredentials(accessKey.trim(), secretKey.trim(), deviceSn.trim(), host)
-                        if (repository.settings.first().isMonitoringEnabled &&
-                            accessKey.isNotBlank() && secretKey.isNotBlank() && deviceSn.isNotBlank()
-                        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = settings.connectionMode == ConnectionMode.BLE,
+                    onClick = {
+                        update {
+                            repository.updateConnectionMode(ConnectionMode.BLE)
+                            val updated = repository.settings.first()
                             EcoFlowSyncWorker.schedulePeriodicSync(context)
-                            EcoFlowSyncWorker.triggerImmediateSync(context)
+                            EcoFlowBleMonitorService.syncServiceState(context, updated, reconnect = true)
                         }
-                    }
-                },
-            ) { Text("Сохранить") }
-            OutlinedButton(
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !testing,
-                onClick = {
-                    testing = true
-                    scope.launch {
-                        try {
-                            val result = EcoFlowApiClient().fetchDeviceQuota(accessKey.trim(), secretKey.trim(), deviceSn.trim(), host)
-                            val status = result.getOrNull()
-                            val message = if (status?.isOnline == true) {
-                                "Подключение успешно: заряд ${status.soc}%"
-                            } else {
-                                "Ошибка подключения: ${result.exceptionOrNull()?.localizedMessage ?: "нет данных"}"
+                    },
+                    label = { Text("Bluetooth") },
+                )
+                FilterChip(
+                    selected = settings.connectionMode == ConnectionMode.CLOUD_API,
+                    onClick = {
+                        update {
+                            repository.updateConnectionMode(ConnectionMode.CLOUD_API)
+                            val updated = repository.settings.first()
+                            EcoFlowBleMonitorService.syncServiceState(context, updated)
+                            EcoFlowSyncWorker.schedulePeriodicSync(context)
+                        }
+                    },
+                    label = { Text("Cloud API") },
+                )
+                FilterChip(
+                    selected = settings.connectionMode == ConnectionMode.AUTO,
+                    onClick = {
+                        update {
+                            repository.updateConnectionMode(ConnectionMode.AUTO)
+                            val updated = repository.settings.first()
+                            EcoFlowSyncWorker.schedulePeriodicSync(context)
+                            EcoFlowBleMonitorService.syncServiceState(context, updated, reconnect = true)
+                        }
+                    },
+                    label = { Text("Авто") },
+                )
+            }
+        }
+
+        if (settings.usesBle) {
+            DarkCard {
+                Text("Bluetooth (River 2 Pro)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    "Постоянное BLE-соединение рядом со станцией: мгновенные уведомления о заряде и появлении света",
+                    color = Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (bleState.detail.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Статус BLE: ${bleState.detail}",
+                        color = if (bleState.phase == BleConnectionPhase.CONNECTED) Mint else Amber,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                if (!hasBlePermissions) {
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { blePermissionLauncher.launch(EcoFlowBlePermissions.requiredPermissions()) },
+                    ) { Text("Разрешить доступ к Bluetooth") }
+                    Spacer(Modifier.height(8.dp))
+                }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !scanningBle,
+                    onClick = {
+                        if (!EcoFlowBlePermissions.hasAll(context)) {
+                            blePermissionLauncher.launch(EcoFlowBlePermissions.requiredPermissions())
+                            return@OutlinedButton
+                        }
+                        scanningBle = true
+                        discoveredDevices = emptyList()
+                        scope.launch {
+                            try {
+                                val devices = EcoFlowBleMonitorService.scanNearbyDevices(context) { partial ->
+                                    discoveredDevices = partial
+                                }
+                                discoveredDevices = devices
+                                if (devices.isEmpty()) {
+                                    snackbar.showSnackbar("Станции EcoFlow рядом не найдены (закройте официальное приложение EcoFlow)")
+                                }
+                            } finally {
+                                scanningBle = false
                             }
-                            snackbar.showSnackbar(message)
-                        } finally {
-                            testing = false
+                        }
+                    },
+                ) {
+                    if (scanningBle) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (scanningBle) "Поиск станций (8 сек)..." else "Найти станцию по Bluetooth")
+                }
+
+                if (discoveredDevices.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Найденные устройства (нажмите для выбора):", color = Muted, style = MaterialTheme.typography.labelMedium)
+                    Spacer(Modifier.height(6.dp))
+                    discoveredDevices.forEach { device ->
+                        val selected = bleAddress.equals(device.address, ignoreCase = true)
+                        OutlinedButton(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                            onClick = {
+                                bleAddress = device.address
+                                bleName = device.name
+                                deviceSn = device.serialNumber
+                                scope.launch { snackbar.showSnackbar("Выбрана станция ${device.name} (${device.serialNumber})") }
+                            },
+                        ) {
+                            Text(
+                                (if (selected) "✓ " else "") +
+                                    "${device.name} • ${device.serialNumber} (${device.rssi} dBm)",
+                            )
                         }
                     }
-                },
-            ) { Text(if (testing) "Проверка..." else "Проверить подключение") }
+                }
+
+                if (bleAddress.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Выбрано: ${bleName.ifBlank { "EcoFlow" }} ($bleAddress)",
+                        color = Mint,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = deviceSn,
+                    onValueChange = { deviceSn = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Серийный номер (Device SN)") },
+                    singleLine = true,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = bleUserId,
+                    onValueChange = { bleUserId = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("EcoFlow User ID (для BLE)") },
+                    supportingText = { Text("Числовой ID аккаунта EcoFlow, к которому привязана станция") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { showLoginLookup = !showLoginLookup },
+                ) {
+                    Text(if (showLoginLookup) "Скрыть получение User ID" else "Получить User ID по логину EcoFlow")
+                }
+
+                if (showLoginLookup) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Разовый вход для получения числового User ID (пароль не сохраняется)",
+                        color = Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = loginEmail,
+                        onValueChange = { loginEmail = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Email аккаунта EcoFlow") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = loginPassword,
+                        onValueChange = { loginPassword = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Пароль аккаунта EcoFlow") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = host == UserSettings.DEFAULT_API_HOST,
+                            onClick = { host = UserSettings.DEFAULT_API_HOST },
+                            label = { Text("EU (api-e)") },
+                        )
+                        FilterChip(
+                            selected = host == UserSettings.GLOBAL_API_HOST,
+                            onClick = { host = UserSettings.GLOBAL_API_HOST },
+                            label = { Text("Global (api)") },
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !fetchingUserId,
+                        onClick = {
+                            fetchingUserId = true
+                            scope.launch {
+                                try {
+                                    val result = EcoFlowAccountClient().fetchUserId(loginEmail, loginPassword, host)
+                                    val id = result.getOrNull()
+                                    if (id != null) {
+                                        bleUserId = id
+                                        loginPassword = ""
+                                        showLoginLookup = false
+                                        snackbar.showSnackbar("User ID получен: $id")
+                                    } else {
+                                        snackbar.showSnackbar(
+                                            result.exceptionOrNull()?.localizedMessage ?: "Не удалось получить User ID",
+                                        )
+                                    }
+                                } finally {
+                                    fetchingUserId = false
+                                }
+                            }
+                        },
+                    ) { Text(if (fetchingUserId) "Получение..." else "Получить User ID") }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        update("Настройки Bluetooth сохранены") {
+                            repository.updateBleConfig(
+                                deviceAddress = bleAddress.trim(),
+                                deviceName = bleName.trim(),
+                                deviceSn = deviceSn.trim(),
+                                userId = bleUserId.trim(),
+                            )
+                            val updated = repository.settings.first()
+                            if (EcoFlowBlePermissions.hasAll(context)) {
+                                EcoFlowBleMonitorService.syncServiceState(context, updated, reconnect = true)
+                            } else {
+                                blePermissionLauncher.launch(EcoFlowBlePermissions.requiredPermissions())
+                            }
+                        }
+                    },
+                ) { Text("Сохранить и подключить BLE") }
+            }
+        }
+
+        if (settings.usesCloud) {
+            DarkCard {
+                Text("Cloud API", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("Данные EcoFlow Open API", color = Muted, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(16.dp))
+                OutlinedTextField(accessKey, { accessKey = it }, Modifier.fillMaxWidth(), label = { Text("AccessKey") }, singleLine = true)
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    secretKey, { secretKey = it }, Modifier.fillMaxWidth(), label = { Text("SecretKey") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(deviceSn, { deviceSn = it }, Modifier.fillMaxWidth(), label = { Text("Device SN") }, singleLine = true)
+                Spacer(Modifier.height(12.dp))
+                Text("API Host", style = MaterialTheme.typography.labelLarge)
+                Column {
+                    FilterChip(selected = host == UserSettings.DEFAULT_API_HOST, onClick = { host = UserSettings.DEFAULT_API_HOST }, label = { Text("api-e.ecoflow.com") })
+                    FilterChip(selected = host == UserSettings.GLOBAL_API_HOST, onClick = { host = UserSettings.GLOBAL_API_HOST }, label = { Text("api.ecoflow.com") })
+                }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        update("Настройки сохранены") {
+                            repository.updateCredentials(accessKey.trim(), secretKey.trim(), deviceSn.trim(), host)
+                            val updated = repository.settings.first()
+                            if (updated.isMonitoringEnabled && updated.isCloudConfigured) {
+                                EcoFlowSyncWorker.schedulePeriodicSync(context)
+                                EcoFlowSyncWorker.triggerImmediateSync(context)
+                            }
+                        }
+                    },
+                ) { Text("Сохранить") }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !testing,
+                    onClick = {
+                        testing = true
+                        scope.launch {
+                            try {
+                                val result = EcoFlowApiClient().fetchDeviceQuota(accessKey.trim(), secretKey.trim(), deviceSn.trim(), host)
+                                val status = result.getOrNull()
+                                val message = if (status?.isOnline == true) {
+                                    "Подключение успешно: заряд ${status.soc}%"
+                                } else {
+                                    "Ошибка подключения: ${result.exceptionOrNull()?.localizedMessage ?: "нет данных"}"
+                                }
+                                snackbar.showSnackbar(message)
+                            } finally {
+                                testing = false
+                            }
+                        }
+                    },
+                ) { Text(if (testing) "Проверка..." else "Проверить подключение") }
+            }
         }
         DarkCard {
             Text("Мониторинг и экономия батареи", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -411,24 +753,28 @@ private fun SettingsTab(settings: UserSettings, repository: SettingsRepository, 
                     onCheckedChange = { enabled -> update { EcoFlowSyncWorker.setMonitoringEnabled(context, enabled) } },
                 )
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Авто-пауза при полном заряде")
-                    Text(
-                        "Снижать частоту проверок до 1 раза в час при 98–100% в режиме ожидания",
-                        color = Muted,
-                        style = MaterialTheme.typography.bodySmall,
+            if (settings.usesCloud) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Авто-пауза при полном заряде")
+                        Text(
+                            "Снижать частоту проверок Cloud API до 1 раза в час при 98–100% в режиме ожидания",
+                            color = Muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoEcoIdleEnabled,
+                        onCheckedChange = { enabled -> update { EcoFlowSyncWorker.setAutoEcoIdleEnabled(context, enabled) } },
                     )
                 }
-                Switch(
-                    checked = settings.autoEcoIdleEnabled,
-                    onCheckedChange = { enabled -> update { EcoFlowSyncWorker.setAutoEcoIdleEnabled(context, enabled) } },
-                )
             }
             Spacer(Modifier.height(8.dp))
             Text(
                 when {
                     !settings.isMonitoringEnabled -> "На паузе"
+                    settings.connectionMode == ConnectionMode.BLE -> "Постоянный BLE-мониторинг (рядом со станцией)"
+                    settings.connectionMode == ConnectionMode.AUTO -> "BLE (рядом) + Cloud API (${settings.currentPollIntervalMinutes} мин)"
                     settings.currentPollIntervalMinutes == 60L -> "Режим ожидания: 1 раз в час"
                     else -> "Интервал: 15 мин"
                 },

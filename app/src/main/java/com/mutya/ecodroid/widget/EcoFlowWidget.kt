@@ -35,6 +35,7 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.mutya.ecodroid.MainActivity
 import com.mutya.ecodroid.R
+import com.mutya.ecodroid.ble.EcoFlowBleMonitorService
 import com.mutya.ecodroid.data.SettingsRepository
 import com.mutya.ecodroid.data.SyncSnapshot
 import com.mutya.ecodroid.data.UserSettings
@@ -58,8 +59,7 @@ class EcoFlowWidget : GlanceAppWidget() {
 
 @Composable
 private fun WidgetContent(settings: UserSettings?, snapshot: SyncSnapshot) {
-    val configured = settings != null && settings.accessKey.isNotBlank() &&
-        settings.secretKey.isNotBlank() && settings.deviceSn.isNotBlank()
+    val configured = settings != null && settings.isConfiguredForCurrentMode
     val status = snapshot.lastStatus
     val compact = LocalSize.current.width < 160.dp || LocalSize.current.height < 140.dp
     val background = if (configured && snapshot.online) R.drawable.widget_background else R.drawable.widget_background_offline
@@ -138,6 +138,7 @@ private fun WidgetContent(settings: UserSettings?, snapshot: SyncSnapshot) {
             val updated = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(status.updatedAtMillis))
             val footer = when {
                 !currentSettings.isMonitoringEnabled -> "На паузе"
+                currentSettings.usesBle && !currentSettings.usesCloud -> "обновлено $updated • BLE"
                 currentSettings.currentPollIntervalMinutes == 60L -> "обновлено $updated • эко (1ч)"
                 else -> "обновлено $updated"
             }
@@ -158,7 +159,12 @@ class RefreshWidgetAction : ActionCallback {
         glanceId: GlanceId,
         parameters: androidx.glance.action.ActionParameters,
     ) {
-        if (SettingsRepository(context).settings.first().isMonitoringEnabled) {
+        val settings = SettingsRepository(context).settings.first()
+        if (!settings.isMonitoringEnabled) return
+        if (settings.usesBle && settings.isBleConfigured) {
+            EcoFlowBleMonitorService.syncServiceState(context, settings, reconnect = true)
+        }
+        if (settings.usesCloud && settings.isCloudConfigured) {
             EcoFlowSyncWorker.triggerImmediateSync(context)
         }
     }

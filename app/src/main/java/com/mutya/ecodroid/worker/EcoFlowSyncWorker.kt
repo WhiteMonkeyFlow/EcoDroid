@@ -12,8 +12,11 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.glance.appwidget.updateAll
+import com.mutya.ecodroid.ble.BleConnectionPhase
+import com.mutya.ecodroid.ble.EcoFlowBleMonitorService
 import com.mutya.ecodroid.data.BatteryHistoryDb
 import com.mutya.ecodroid.data.BatteryRecord
+import com.mutya.ecodroid.data.ConnectionMode
 import com.mutya.ecodroid.data.SettingsRepository
 import com.mutya.ecodroid.data.UserSettings
 import com.mutya.ecodroid.network.EcoFlowApiClient
@@ -37,11 +40,21 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             val settings = repository.settings.first()
             if (!settings.isMonitoringEnabled) {
                 cancelPeriodicIfDisabled(applicationContext)
+                EcoFlowBleMonitorService.stop(applicationContext)
                 EcoFlowWidget().updateAll(applicationContext)
                 return@withLock Result.success()
             }
-            if (settings.accessKey.isBlank() || settings.secretKey.isBlank() || settings.deviceSn.isBlank()) {
+            if (!settings.usesCloud || !settings.isCloudConfigured) {
+                if (!settings.usesCloud) {
+                    WorkManager.getInstance(applicationContext)
+                        .cancelUniqueWork(PERIODIC_WORK_NAME).awaitCompletion()
+                }
                 EcoFlowWidget().updateAll(applicationContext)
+                return@withLock Result.success()
+            }
+            if (settings.connectionMode == ConnectionMode.AUTO &&
+                EcoFlowBleMonitorService.connectionState.value.phase == BleConnectionPhase.CONNECTED
+            ) {
                 return@withLock Result.success()
             }
             val result = EcoFlowApiClient().fetchDeviceQuota(
@@ -129,22 +142,30 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
 
         suspend fun schedulePeriodicSync(context: Context) = scheduleMutex.withLock {
             val settings = SettingsRepository(context).settings.first()
-            if (settings.isMonitoringEnabled) {
+            if (settings.isMonitoringEnabled && settings.usesCloud && settings.isCloudConfigured) {
                 enqueuePeriodic(context, settings.currentPollIntervalMinutes, ExistingPeriodicWorkPolicy.UPDATE)
+            } else {
+                WorkManager.getInstance(context.applicationContext)
+                    .cancelUniqueWork(PERIODIC_WORK_NAME).awaitCompletion()
             }
         }
 
         suspend fun setMonitoringEnabled(context: Context, enabled: Boolean) = scheduleMutex.withLock {
             val repository = SettingsRepository(context)
             repository.setMonitoringEnabled(enabled)
+            val settings = repository.settings.first()
             val manager = WorkManager.getInstance(context.applicationContext)
             if (enabled) {
-                repository.setCurrentPollIntervalMinutes(15L)
-                enqueuePeriodic(context, 15L, ExistingPeriodicWorkPolicy.UPDATE)
-                triggerImmediateSync(context)
+                if (settings.usesCloud && settings.isCloudConfigured) {
+                    repository.setCurrentPollIntervalMinutes(15L)
+                    enqueuePeriodic(context, 15L, ExistingPeriodicWorkPolicy.UPDATE)
+                    triggerImmediateSync(context)
+                }
+                EcoFlowBleMonitorService.syncServiceState(context, settings, reconnect = true)
             } else {
                 manager.cancelUniqueWork(PERIODIC_WORK_NAME).awaitCompletion()
                 manager.cancelAllWorkByTag(IMMEDIATE_WORK_TAG).awaitCompletion()
+                EcoFlowBleMonitorService.stop(context)
             }
         }
 
@@ -152,7 +173,7 @@ class EcoFlowSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             val repository = SettingsRepository(context)
             repository.setAutoEcoIdleEnabled(enabled)
             val settings = repository.settings.first()
-            if (settings.isMonitoringEnabled) {
+            if (settings.isMonitoringEnabled && settings.usesCloud && settings.isCloudConfigured) {
                 if (!enabled) {
                     enqueuePeriodic(context, 15L, ExistingPeriodicWorkPolicy.UPDATE)
                     repository.setCurrentPollIntervalMinutes(15L)

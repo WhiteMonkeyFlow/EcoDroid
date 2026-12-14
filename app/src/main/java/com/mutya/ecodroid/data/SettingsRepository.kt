@@ -13,6 +13,18 @@ import kotlinx.coroutines.flow.map
 
 private val Context.settingsDataStore by preferencesDataStore(name = "settings")
 
+enum class ConnectionMode {
+    BLE,
+    CLOUD_API,
+    AUTO;
+
+    companion object {
+        fun fromStored(value: String?, hasCloudCredentials: Boolean): ConnectionMode =
+            entries.firstOrNull { it.name == value }
+                ?: if (hasCloudCredentials) CLOUD_API else BLE
+    }
+}
+
 data class UserSettings(
     val accessKey: String = "",
     val secretKey: String = "",
@@ -27,7 +39,30 @@ data class UserSettings(
     val isMonitoringEnabled: Boolean = true,
     val autoEcoIdleEnabled: Boolean = true,
     val currentPollIntervalMinutes: Long = 15L,
+    val connectionMode: ConnectionMode = ConnectionMode.BLE,
+    val bleDeviceAddress: String = "",
+    val bleDeviceName: String = "",
+    val bleUserId: String = "",
 ) {
+    val isCloudConfigured: Boolean
+        get() = accessKey.isNotBlank() && secretKey.isNotBlank() && deviceSn.isNotBlank()
+
+    val isBleConfigured: Boolean
+        get() = bleUserId.isNotBlank() && (bleDeviceAddress.isNotBlank() || deviceSn.isNotBlank())
+
+    val usesBle: Boolean
+        get() = connectionMode == ConnectionMode.BLE || connectionMode == ConnectionMode.AUTO
+
+    val usesCloud: Boolean
+        get() = connectionMode == ConnectionMode.CLOUD_API || connectionMode == ConnectionMode.AUTO
+
+    val isConfiguredForCurrentMode: Boolean
+        get() = when (connectionMode) {
+            ConnectionMode.BLE -> isBleConfigured
+            ConnectionMode.CLOUD_API -> isCloudConfigured
+            ConnectionMode.AUTO -> isBleConfigured || isCloudConfigured
+        }
+
     companion object {
         const val DEFAULT_API_HOST = "https://api-e.ecoflow.com"
         const val GLOBAL_API_HOST = "https://api.ecoflow.com"
@@ -48,10 +83,14 @@ class SettingsRepository(context: Context) {
     private val dataStore = context.applicationContext.settingsDataStore
 
     val settings: Flow<UserSettings> = dataStore.data.map { preferences ->
+        val accessKey = preferences[ACCESS_KEY] ?: ""
+        val secretKey = preferences[SECRET_KEY] ?: ""
+        val deviceSn = preferences[DEVICE_SN] ?: ""
+        val hasCloud = accessKey.isNotBlank() && secretKey.isNotBlank() && deviceSn.isNotBlank()
         UserSettings(
-            accessKey = preferences[ACCESS_KEY] ?: "",
-            secretKey = preferences[SECRET_KEY] ?: "",
-            deviceSn = preferences[DEVICE_SN] ?: "",
+            accessKey = accessKey,
+            secretKey = secretKey,
+            deviceSn = deviceSn,
             apiHost = preferences[API_HOST] ?: UserSettings.DEFAULT_API_HOST,
             notificationsEnabled = preferences[NOTIFICATIONS_ENABLED] ?: true,
             powerGridNotifyEnabled = preferences[POWER_GRID_NOTIFY_ENABLED] ?: true,
@@ -62,6 +101,10 @@ class SettingsRepository(context: Context) {
             isMonitoringEnabled = preferences[MONITORING_ENABLED] ?: true,
             autoEcoIdleEnabled = preferences[AUTO_ECO_IDLE_ENABLED] ?: true,
             currentPollIntervalMinutes = preferences[POLL_INTERVAL] ?: 15L,
+            connectionMode = ConnectionMode.fromStored(preferences[CONNECTION_MODE], hasCloud),
+            bleDeviceAddress = preferences[BLE_DEVICE_ADDRESS] ?: "",
+            bleDeviceName = preferences[BLE_DEVICE_NAME] ?: "",
+            bleUserId = preferences[BLE_USER_ID] ?: "",
         )
     }
 
@@ -83,6 +126,41 @@ class SettingsRepository(context: Context) {
             },
             online = preferences[LAST_ONLINE] ?: false,
         )
+    }
+
+    suspend fun updateConnectionMode(mode: ConnectionMode) {
+        dataStore.edit { preferences ->
+            preferences[CONNECTION_MODE] = mode.name
+        }
+    }
+
+    suspend fun updateBleConfig(
+        deviceAddress: String,
+        deviceName: String,
+        deviceSn: String,
+        userId: String,
+    ) {
+        dataStore.edit { preferences ->
+            val previousSn = preferences[DEVICE_SN] ?: ""
+            val previousAddr = preferences[BLE_DEVICE_ADDRESS] ?: ""
+            val previousUserId = preferences[BLE_USER_ID] ?: ""
+            val targetChanged = (deviceSn.isNotBlank() && previousSn.isNotBlank() && previousSn != deviceSn) ||
+                (deviceAddress.isNotBlank() && previousAddr.isNotBlank() && previousAddr != deviceAddress)
+            if (targetChanged) {
+                preferences[HISTORY_START] = System.currentTimeMillis()
+            }
+            if (targetChanged || previousUserId != userId) {
+                preferences[LOW_BATTERY_NOTIFIED] = false
+                preferences.remove(LAST_KNOWN_GRID_ONLINE)
+                preferences[LAST_ONLINE] = false
+            }
+            preferences[BLE_DEVICE_ADDRESS] = deviceAddress
+            preferences[BLE_DEVICE_NAME] = deviceName
+            if (deviceSn.isNotBlank()) {
+                preferences[DEVICE_SN] = deviceSn
+            }
+            preferences[BLE_USER_ID] = userId
+        }
     }
 
     suspend fun updateCredentials(
@@ -124,12 +202,7 @@ class SettingsRepository(context: Context) {
     suspend fun updateGridState(online: Boolean, expected: UserSettings): GridStateUpdate? {
         var update: GridStateUpdate? = null
         dataStore.edit { preferences ->
-            if ((preferences[MONITORING_ENABLED] ?: true) &&
-                preferences[ACCESS_KEY] == expected.accessKey &&
-                preferences[SECRET_KEY] == expected.secretKey &&
-                preferences[DEVICE_SN] == expected.deviceSn &&
-                preferences[API_HOST] == expected.apiHost
-            ) {
+            if ((preferences[MONITORING_ENABLED] ?: true) && matchesTarget(preferences, expected)) {
                 update = GridStateUpdate(
                     previousOnline = preferences[LAST_KNOWN_GRID_ONLINE],
                     notificationsEnabled = preferences[POWER_GRID_NOTIFY_ENABLED] ?: true,
@@ -167,11 +240,7 @@ class SettingsRepository(context: Context) {
     suspend fun saveSyncStatus(status: EcoFlowStatus, expected: UserSettings): Boolean {
         var saved = false
         dataStore.edit { preferences ->
-            if (preferences[ACCESS_KEY] == expected.accessKey &&
-                preferences[SECRET_KEY] == expected.secretKey &&
-                preferences[DEVICE_SN] == expected.deviceSn &&
-                preferences[API_HOST] == expected.apiHost
-            ) {
+            if (matchesTarget(preferences, expected)) {
                 preferences[LAST_SOC] = status.soc
                 preferences[LAST_WATTS_IN] = status.wattsInSum
                 preferences[LAST_WATTS_OUT] = status.wattsOutSum
@@ -191,14 +260,28 @@ class SettingsRepository(context: Context) {
 
     suspend fun markSyncFailed(expected: UserSettings) {
         dataStore.edit { preferences ->
-            if (preferences[ACCESS_KEY] == expected.accessKey &&
-                preferences[SECRET_KEY] == expected.secretKey &&
-                preferences[DEVICE_SN] == expected.deviceSn &&
-                preferences[API_HOST] == expected.apiHost
-            ) {
+            if (matchesTarget(preferences, expected)) {
                 preferences[LAST_ONLINE] = false
             }
         }
+    }
+
+    private fun matchesTarget(
+        preferences: androidx.datastore.preferences.core.Preferences,
+        expected: UserSettings,
+    ): Boolean {
+        val currentSn = preferences[DEVICE_SN] ?: ""
+        val currentAddr = preferences[BLE_DEVICE_ADDRESS] ?: ""
+        val currentUserId = preferences[BLE_USER_ID] ?: ""
+        val currentAccess = preferences[ACCESS_KEY] ?: ""
+        val currentSecret = preferences[SECRET_KEY] ?: ""
+        val currentHost = preferences[API_HOST] ?: UserSettings.DEFAULT_API_HOST
+        return currentSn == expected.deviceSn &&
+            currentAddr == expected.bleDeviceAddress &&
+            currentUserId == expected.bleUserId &&
+            currentAccess == expected.accessKey &&
+            currentSecret == expected.secretKey &&
+            currentHost == expected.apiHost
     }
 
     private companion object {
@@ -206,6 +289,10 @@ class SettingsRepository(context: Context) {
         val SECRET_KEY = stringPreferencesKey("secret_key")
         val DEVICE_SN = stringPreferencesKey("device_sn")
         val API_HOST = stringPreferencesKey("api_host")
+        val CONNECTION_MODE = stringPreferencesKey("connection_mode")
+        val BLE_DEVICE_ADDRESS = stringPreferencesKey("ble_device_address")
+        val BLE_DEVICE_NAME = stringPreferencesKey("ble_device_name")
+        val BLE_USER_ID = stringPreferencesKey("ble_user_id")
         val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
         val POWER_GRID_NOTIFY_ENABLED = booleanPreferencesKey("power_grid_notify_enabled")
         val LAST_KNOWN_GRID_ONLINE = booleanPreferencesKey("last_known_grid_online")
