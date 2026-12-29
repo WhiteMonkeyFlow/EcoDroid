@@ -1,5 +1,7 @@
 package com.mutya.ecodroid.vpn
 
+import android.app.AlarmManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -14,11 +16,16 @@ import com.mutya.ecodroid.widget.VpnWidget
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -35,6 +42,7 @@ data class VpnUiState(
     val profileName: String = "",
     val endpoint: String = "",
     val connectedSinceMillis: Long? = null,
+    val disconnectAtMillis: Long? = null,
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
     val errorMessage: String? = null,
@@ -56,11 +64,16 @@ sealed interface VpnToggleResult {
 object VpnController {
     private const val TAG = "VpnController"
     private const val TUNNEL_NAME = "ecodroid"
+    private const val AUTO_DISCONNECT_REQUEST_CODE = 401
 
     private val mutex = Mutex()
+    private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile
     private var backend: GoBackend? = null
+
+    @Volatile
+    private var autoDisconnectJob: Job? = null
 
     private val _uiState = MutableStateFlow(VpnUiState())
     val uiState: StateFlow<VpnUiState> = _uiState.asStateFlow()
@@ -75,6 +88,10 @@ object VpnController {
                 Tunnel.State.DOWN -> VpnConnectionState.DISCONNECTED
                 Tunnel.State.TOGGLE -> current.state
             }
+            if (mapped == VpnConnectionState.DISCONNECTED) {
+                autoDisconnectJob?.cancel()
+                autoDisconnectJob = null
+            }
             _uiState.value = current.copy(
                 state = mapped,
                 connectedSinceMillis = if (mapped == VpnConnectionState.CONNECTED) {
@@ -82,6 +99,7 @@ object VpnController {
                 } else {
                     null
                 },
+                disconnectAtMillis = if (mapped == VpnConnectionState.CONNECTED) current.disconnectAtMillis else null,
                 rxBytes = if (mapped == VpnConnectionState.CONNECTED) current.rxBytes else 0L,
                 txBytes = if (mapped == VpnConnectionState.CONNECTED) current.txBytes else 0L,
                 errorMessage = if (mapped == VpnConnectionState.CONNECTED) null else current.errorMessage,
@@ -112,6 +130,7 @@ object VpnController {
             profileName = settings.profileName,
             endpoint = parsed?.endpoint ?: current.endpoint,
             connectedSinceMillis = if (up) current.connectedSinceMillis ?: System.currentTimeMillis() else null,
+            disconnectAtMillis = if (up) current.disconnectAtMillis else null,
             rxBytes = if (up) current.rxBytes else 0L,
             txBytes = if (up) current.txBytes else 0L,
         )
@@ -130,9 +149,11 @@ object VpnController {
         }
         if (stats == null) {
             if (!withContext(Dispatchers.IO) { isTunnelUp(appContext) }) {
+                cancelAutoDisconnect(appContext)
                 _uiState.value = _uiState.value.copy(
                     state = VpnConnectionState.DISCONNECTED,
                     connectedSinceMillis = null,
+                    disconnectAtMillis = null,
                     rxBytes = 0L,
                     txBytes = 0L,
                 )
@@ -175,16 +196,29 @@ object VpnController {
             withContext(Dispatchers.IO) {
                 getBackend(appContext).setState(tunnel, Tunnel.State.UP, parsed.config)
             }
+            val now = System.currentTimeMillis()
+            val disconnectAt = if (settings.autoDisconnectMinutes > 0) {
+                now + settings.autoDisconnectMinutes * 60_000L
+            } else {
+                null
+            }
             _uiState.value = VpnUiState(
                 state = VpnConnectionState.CONNECTED,
                 profileName = settings.profileName,
                 endpoint = parsed.endpoint,
-                connectedSinceMillis = System.currentTimeMillis(),
+                connectedSinceMillis = now,
+                disconnectAtMillis = disconnectAt,
             )
+            if (disconnectAt != null) {
+                scheduleAutoDisconnect(appContext, disconnectAt)
+            } else {
+                cancelAutoDisconnect(appContext)
+            }
             notifySystemSurfaces(appContext)
             VpnToggleResult.Success
         } catch (exception: Exception) {
             Log.e(TAG, "Failed to bring WireGuard tunnel UP", exception)
+            cancelAutoDisconnect(appContext)
             val msg = exception.localizedMessage ?: "Не удалось подключиться к VPN"
             _uiState.value = VpnUiState(
                 state = VpnConnectionState.ERROR,
@@ -199,6 +233,7 @@ object VpnController {
 
     suspend fun disconnect(context: Context): VpnToggleResult = mutex.withLock {
         val appContext = context.applicationContext
+        cancelAutoDisconnect(appContext)
         val current = _uiState.value
         return@withLock try {
             withContext(Dispatchers.IO) {
@@ -207,6 +242,7 @@ object VpnController {
             _uiState.value = current.copy(
                 state = VpnConnectionState.DISCONNECTED,
                 connectedSinceMillis = null,
+                disconnectAtMillis = null,
                 rxBytes = 0L,
                 txBytes = 0L,
                 errorMessage = null,
@@ -222,15 +258,34 @@ object VpnController {
         }
     }
 
+    suspend fun extendAutoDisconnect(context: Context, extraMinutes: Int = 30) {
+        val appContext = context.applicationContext
+        val current = _uiState.value
+        if (current.state != VpnConnectionState.CONNECTED) return
+        val base = maxOf(current.disconnectAtMillis ?: System.currentTimeMillis(), System.currentTimeMillis())
+        val nextAt = base + extraMinutes * 60_000L
+        _uiState.value = current.copy(disconnectAtMillis = nextAt)
+        scheduleAutoDisconnect(appContext, nextAt)
+        notifySystemSurfaces(appContext)
+    }
+
+    suspend fun disconnectIfTimerExpired(context: Context) {
+        val appContext = context.applicationContext
+        val target = _uiState.value.disconnectAtMillis
+        val now = System.currentTimeMillis()
+        if (target == null || now + 1_000L >= target) {
+            if (withContext(Dispatchers.IO) { isTunnelUp(appContext) }) {
+                Log.i(TAG, "Auto-disconnect timer expired; turning VPN off")
+                disconnect(appContext)
+            }
+        }
+    }
+
     suspend fun toggle(context: Context): VpnToggleResult {
         val up = withContext(Dispatchers.IO) { isTunnelUp(context.applicationContext) }
         return if (up) disconnect(context) else connect(context)
     }
 
-    /**
-     * Used by the Home Screen Widget and Quick Settings Tile:
-     * toggles immediately if VPN permission is already granted, or opens MainActivity to grant permission / configure.
-     */
     suspend fun toggleFromBackground(context: Context) {
         val appContext = context.applicationContext
         when (toggle(appContext)) {
@@ -248,6 +303,44 @@ object VpnController {
             }
             else -> Unit
         }
+    }
+
+    private fun scheduleAutoDisconnect(appContext: Context, disconnectAtMillis: Long) {
+        cancelAutoDisconnect(appContext)
+        val delayMs = (disconnectAtMillis - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        autoDisconnectJob = timerScope.launch {
+            delay(delayMs)
+            disconnectIfTimerExpired(appContext)
+        }
+        val alarmManager = appContext.getSystemService(AlarmManager::class.java)
+        if (alarmManager != null) {
+            val pi = autoDisconnectPendingIntent(appContext)
+            runCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, disconnectAtMillis, pi)
+            }
+        }
+    }
+
+    private fun cancelAutoDisconnect(appContext: Context) {
+        autoDisconnectJob?.cancel()
+        autoDisconnectJob = null
+        val alarmManager = appContext.getSystemService(AlarmManager::class.java)
+        if (alarmManager != null) {
+            runCatching {
+                alarmManager.cancel(autoDisconnectPendingIntent(appContext))
+            }
+        }
+    }
+
+    private fun autoDisconnectPendingIntent(appContext: Context): PendingIntent {
+        val intent = Intent(appContext, VpnAutoDisconnectReceiver::class.java)
+            .setAction(VpnAutoDisconnectReceiver.ACTION_AUTO_DISCONNECT)
+        return PendingIntent.getBroadcast(
+            appContext,
+            AUTO_DISCONNECT_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private suspend fun notifySystemSurfaces(appContext: Context) {

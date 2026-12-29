@@ -78,8 +78,12 @@ private fun VpnWidgetContent(settings: VpnSettings, vpnState: VpnUiState) {
             )
         }
         Spacer(modifier = GlanceModifier.height(4.dp))
+        val remainingMin = vpnState.disconnectAtMillis?.let {
+            ((it - System.currentTimeMillis()).coerceAtLeast(0L) / 60_000L + 1L)
+        }
         val statusText = when {
             !settings.isConfigured -> "Настройте конфиг"
+            connected && remainingMin != null -> "● Подключён • ${remainingMin}м"
             connected -> "● Подключён"
             connecting -> "Подключение…"
             vpnState.state == VpnConnectionState.ERROR -> "⚠ Ошибка"

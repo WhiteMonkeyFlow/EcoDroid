@@ -15,12 +15,14 @@ private val Context.vpnSettingsDataStore by preferencesDataStore(name = "vpn_set
 data class VpnSettings(
     val profileName: String = DEFAULT_PROFILE_NAME,
     val configText: String = "",
+    val autoDisconnectMinutes: Int = DEFAULT_AUTO_DISCONNECT_MINUTES,
 ) {
     val isConfigured: Boolean
         get() = configText.isNotBlank()
 
     companion object {
         const val DEFAULT_PROFILE_NAME = "Germany MVPS"
+        const val DEFAULT_AUTO_DISCONNECT_MINUTES = 30
     }
 }
 
@@ -54,6 +56,8 @@ class VpnSettingsRepository(context: Context) {
             profileName = prefs[PROFILE_NAME]?.ifBlank { VpnSettings.DEFAULT_PROFILE_NAME }
                 ?: VpnSettings.DEFAULT_PROFILE_NAME,
             configText = prefs[CONFIG_TEXT] ?: "",
+            autoDisconnectMinutes = prefs[AUTO_DISCONNECT_MINUTES]
+                ?: VpnSettings.DEFAULT_AUTO_DISCONNECT_MINUTES,
         )
     }
 
@@ -69,6 +73,13 @@ class VpnSettingsRepository(context: Context) {
         }
     }
 
+    suspend fun setAutoDisconnectMinutes(minutes: Int) {
+        require(minutes in listOf(0, 15, 30, 60)) { "Unsupported auto-disconnect duration" }
+        dataStore.edit { prefs ->
+            prefs[AUTO_DISCONNECT_MINUTES] = minutes
+        }
+    }
+
     suspend fun clearConfig() {
         dataStore.edit { prefs ->
             prefs.remove(CONFIG_TEXT)
@@ -78,5 +89,6 @@ class VpnSettingsRepository(context: Context) {
     private companion object {
         val PROFILE_NAME = stringPreferencesKey("vpn_profile_name")
         val CONFIG_TEXT = stringPreferencesKey("vpn_config_text")
+        val AUTO_DISCONNECT_MINUTES = androidx.datastore.preferences.core.intPreferencesKey("vpn_auto_disconnect_minutes")
     }
 }

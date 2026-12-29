@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -54,7 +56,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -175,6 +181,12 @@ fun MainScreen(
                     settings = currentSettings,
                     vpnState = vpnState,
                     onToggle = ::requestToggleVpn,
+                    onExtendTimer = {
+                        scope.launch {
+                            VpnController.extendAutoDisconnect(context, 30)
+                            snackbar.showSnackbar("Таймер продлён на 30 минут")
+                        }
+                    },
                     onOpenSettings = { selectedTab = 1 },
                 )
             } else {
@@ -189,14 +201,48 @@ fun MainScreen(
 }
 
 @Composable
+private fun PowerIcon(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val strokeWidth = 5.dp.toPx()
+        val inset = strokeWidth / 2f + 2.dp.toPx()
+        val diameter = size.minDimension - inset * 2f
+        val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f)
+
+        // Open circle arc (gap at the top for the vertical power stem)
+        drawArc(
+            color = color,
+            startAngle = -55f,
+            sweepAngle = 290f,
+            useCenter = false,
+            topLeft = topLeft,
+            size = Size(diameter, diameter),
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round),
+        )
+        // Vertical power stem at top center
+        val centerX = size.width / 2f
+        drawLine(
+            color = color,
+            start = Offset(centerX, topLeft.y - 2.dp.toPx()),
+            end = Offset(centerX, size.height / 2f),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
 private fun VpnHomeTab(
     settings: VpnSettings,
     vpnState: VpnUiState,
     onToggle: () -> Unit,
+    onExtendTimer: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(vpnState.connectedSinceMillis, vpnState.state) {
+    LaunchedEffect(vpnState.connectedSinceMillis, vpnState.disconnectAtMillis, vpnState.state) {
         while (vpnState.state == VpnConnectionState.CONNECTED) {
             nowMillis = System.currentTimeMillis()
             delay(1_000)
@@ -243,7 +289,7 @@ private fun VpnHomeTab(
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Box(
                     modifier = Modifier
-                        .size(176.dp)
+                        .size(184.dp)
                         .clip(CircleShape)
                         .background(accentColor.copy(alpha = 0.16f))
                         .border(4.dp, accentColor, CircleShape)
@@ -253,14 +299,13 @@ private fun VpnHomeTab(
                     if (vpnState.isBusy) {
                         CircularProgressIndicator(color = Amber, strokeWidth = 4.dp)
                     } else {
+                        val iconTint = if (vpnState.isConnected) Mint else Color.White
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "⏻",
-                                fontSize = 44.sp,
-                                color = if (vpnState.isConnected) Mint else Color.White,
-                                fontWeight = FontWeight.Bold,
+                            PowerIcon(
+                                color = iconTint,
+                                modifier = Modifier.size(54.dp),
                             )
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(10.dp))
                             Text(
                                 text = when {
                                     !settings.isConfigured -> "НАСТРОИТЬ"
@@ -270,14 +315,46 @@ private fun VpnHomeTab(
                                 fontSize = 13.sp,
                                 letterSpacing = 1.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (vpnState.isConnected) Mint else Color.White,
+                                color = iconTint,
                             )
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.height(24.dp))
+            val remainingAutoMillis = vpnState.disconnectAtMillis?.let { (it - nowMillis).coerceAtLeast(0L) }
+            if (vpnState.isConnected && remainingAutoMillis != null) {
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column {
+                        Text("АВТООТКЛЮЧЕНИЕ ЧЕРЕЗ", color = Muted, fontSize = 10.sp, letterSpacing = 0.5.sp)
+                        Text(
+                            formatSessionDuration(remainingAutoMillis),
+                            color = Amber,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    OutlinedButton(onClick = onExtendTimer) {
+                        Text("+30 мин")
+                    }
+                }
+            } else if (!vpnState.isConnected && settings.autoDisconnectMinutes > 0) {
+                Spacer(Modifier.height(14.dp))
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text(
+                        "Таймер автоотключения: ${settings.autoDisconnectMinutes} мин",
+                        color = Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
             HorizontalDivider(color = Color(0xFF30343B))
             Spacer(Modifier.height(16.dp))
 
@@ -363,6 +440,31 @@ private fun VpnSettingsTab(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        DarkCard {
+            Text("Автоотключение", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                "Автоматически выключать VPN через заданное время, чтобы не расходовать батарею",
+                color = Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(0 to "Выкл", 15 to "15 м", 30 to "30 м", 60 to "60 м").forEach { (minutes, label) ->
+                    FilterChip(
+                        selected = settings.autoDisconnectMinutes == minutes,
+                        onClick = {
+                            scope.launch {
+                                repository.setAutoDisconnectMinutes(minutes)
+                                snackbar.showSnackbar(
+                                    if (minutes == 0) "Автоотключение выключено" else "Таймер: $minutes мин",
+                                )
+                            }
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
         DarkCard {
             Text("Конфигурация WireGuard", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text(

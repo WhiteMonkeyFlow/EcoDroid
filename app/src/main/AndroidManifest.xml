@@ -41,6 +41,9 @@
             </intent-filter>
         </activity>
         <receiver
+            android:name=".vpn.VpnAutoDisconnectReceiver"
+            android:exported="false" />
+        <receiver
             android:name=".EcoDroidWidgetReceiver"
             android:exported="true"
             android:label="@string/app_name">
