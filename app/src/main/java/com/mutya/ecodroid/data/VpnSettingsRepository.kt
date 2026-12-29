@@ -1,7 +1,9 @@
 package com.mutya.ecodroid.data
 
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.wireguard.config.Config
@@ -16,6 +18,7 @@ data class VpnSettings(
     val profileName: String = DEFAULT_PROFILE_NAME,
     val configText: String = "",
     val autoDisconnectMinutes: Int = DEFAULT_AUTO_DISCONNECT_MINUTES,
+    val adGuardDnsEnabled: Boolean = false,
 ) {
     val isConfigured: Boolean
         get() = configText.isNotBlank()
@@ -23,6 +26,7 @@ data class VpnSettings(
     companion object {
         const val DEFAULT_PROFILE_NAME = "Germany MVPS"
         const val DEFAULT_AUTO_DISCONNECT_MINUTES = 30
+        const val ADGUARD_DNS_SERVERS = "94.140.14.14, 94.140.15.15"
     }
 }
 
@@ -33,10 +37,41 @@ data class ParsedVpnConfig(
     val dns: String,
 )
 
-fun parseWireGuardConfig(rawText: String): Result<ParsedVpnConfig> = runCatching {
+internal fun applyAdGuardDns(rawText: String): String {
+    val lines = rawText.replace("\r\n", "\n").split("\n")
+    val result = mutableListOf<String>()
+    var inInterface = false
+    var dnsWritten = false
+
+    for (line in lines) {
+        val trimmed = line.trim()
+        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+            if (inInterface && !dnsWritten) {
+                result += "DNS = ${VpnSettings.ADGUARD_DNS_SERVERS}"
+                dnsWritten = true
+            }
+            inInterface = trimmed.equals("[Interface]", ignoreCase = true)
+            result += line
+        } else if (inInterface && trimmed.matches(Regex("(?i)^DNS\\s*=.*"))) {
+            if (!dnsWritten) {
+                result += "DNS = ${VpnSettings.ADGUARD_DNS_SERVERS}"
+                dnsWritten = true
+            }
+        } else {
+            result += line
+        }
+    }
+    if (inInterface && !dnsWritten) {
+        result += "DNS = ${VpnSettings.ADGUARD_DNS_SERVERS}"
+    }
+    return result.joinToString("\n")
+}
+
+fun parseWireGuardConfig(rawText: String, useAdGuardDns: Boolean = false): Result<ParsedVpnConfig> = runCatching {
     val normalized = rawText.replace("\r\n", "\n").trim()
     require(normalized.isNotBlank()) { "Конфигурация WireGuard пуста" }
-    val config = Config.parse(BufferedReader(StringReader(normalized)))
+    val effectiveText = if (useAdGuardDns) applyAdGuardDns(normalized) else normalized
+    val config = Config.parse(BufferedReader(StringReader(effectiveText)))
     val endpoint = config.peers.firstOrNull()?.endpoint?.map { it.toString() }?.orElse("—") ?: "—"
     val address = config.`interface`.addresses.joinToString(", ") { it.toString() }.ifBlank { "—" }
     val dns = config.`interface`.dnsServers.joinToString(", ") { it.hostAddress ?: it.toString() }.ifBlank { "—" }
@@ -58,6 +93,7 @@ class VpnSettingsRepository(context: Context) {
             configText = prefs[CONFIG_TEXT] ?: "",
             autoDisconnectMinutes = prefs[AUTO_DISCONNECT_MINUTES]
                 ?: VpnSettings.DEFAULT_AUTO_DISCONNECT_MINUTES,
+            adGuardDnsEnabled = prefs[ADGUARD_DNS_ENABLED] ?: false,
         )
     }
 
@@ -80,6 +116,12 @@ class VpnSettingsRepository(context: Context) {
         }
     }
 
+    suspend fun setAdGuardDnsEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[ADGUARD_DNS_ENABLED] = enabled
+        }
+    }
+
     suspend fun clearConfig() {
         dataStore.edit { prefs ->
             prefs.remove(CONFIG_TEXT)
@@ -89,6 +131,7 @@ class VpnSettingsRepository(context: Context) {
     private companion object {
         val PROFILE_NAME = stringPreferencesKey("vpn_profile_name")
         val CONFIG_TEXT = stringPreferencesKey("vpn_config_text")
-        val AUTO_DISCONNECT_MINUTES = androidx.datastore.preferences.core.intPreferencesKey("vpn_auto_disconnect_minutes")
+        val AUTO_DISCONNECT_MINUTES = intPreferencesKey("vpn_auto_disconnect_minutes")
+        val ADGUARD_DNS_ENABLED = booleanPreferencesKey("vpn_adguard_dns_enabled")
     }
 }

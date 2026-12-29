@@ -123,7 +123,7 @@ object VpnController {
         val appContext = context.applicationContext
         val up = withContext(Dispatchers.IO) { isTunnelUp(appContext) }
         val settings = VpnSettingsRepository(appContext).settings.first()
-        val parsed = parseWireGuardConfig(settings.configText).getOrNull()
+        val parsed = parseWireGuardConfig(settings.configText, settings.adGuardDnsEnabled).getOrNull()
         val current = _uiState.value
         _uiState.value = current.copy(
             state = if (up) VpnConnectionState.CONNECTED else VpnConnectionState.DISCONNECTED,
@@ -173,7 +173,7 @@ object VpnController {
         if (!settings.isConfigured) {
             return@withLock VpnToggleResult.NotConfigured
         }
-        val parsed = parseWireGuardConfig(settings.configText).getOrElse { error ->
+        val parsed = parseWireGuardConfig(settings.configText, settings.adGuardDnsEnabled).getOrElse { error ->
             val msg = error.localizedMessage ?: "Некорректная конфигурация WireGuard"
             _uiState.value = _uiState.value.copy(state = VpnConnectionState.ERROR, errorMessage = msg)
             notifySystemSurfaces(appContext)
@@ -226,6 +226,41 @@ object VpnController {
                 endpoint = parsed.endpoint,
                 errorMessage = msg,
             )
+            notifySystemSurfaces(appContext)
+            VpnToggleResult.Failed(msg)
+        }
+    }
+
+    suspend fun setAdGuardDnsEnabled(context: Context, enabled: Boolean): VpnToggleResult = mutex.withLock {
+        val appContext = context.applicationContext
+        val repository = VpnSettingsRepository(appContext)
+        repository.setAdGuardDnsEnabled(enabled)
+
+        val wasUp = withContext(Dispatchers.IO) { isTunnelUp(appContext) }
+        if (!wasUp) return@withLock VpnToggleResult.Success
+
+        val settings = repository.settings.first()
+        val parsed = parseWireGuardConfig(settings.configText, enabled).getOrElse { error ->
+            return@withLock VpnToggleResult.Failed(error.localizedMessage ?: "Ошибка конфига")
+        }
+        val previous = _uiState.value
+        return@withLock try {
+            withContext(Dispatchers.IO) {
+                val b = getBackend(appContext)
+                b.setState(tunnel, Tunnel.State.DOWN, null)
+                b.setState(tunnel, Tunnel.State.UP, parsed.config)
+            }
+            _uiState.value = previous.copy(
+                state = VpnConnectionState.CONNECTED,
+                endpoint = parsed.endpoint,
+                errorMessage = null,
+            )
+            notifySystemSurfaces(appContext)
+            VpnToggleResult.Success
+        } catch (exception: Exception) {
+            Log.e(TAG, "Failed to apply AdGuard DNS on active tunnel", exception)
+            val msg = exception.localizedMessage ?: "Не удалось применить AdGuard DNS"
+            _uiState.value = previous.copy(state = VpnConnectionState.ERROR, errorMessage = msg)
             notifySystemSurfaces(appContext)
             VpnToggleResult.Failed(msg)
         }

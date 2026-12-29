@@ -59,7 +59,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -96,6 +98,7 @@ fun MainScreen(
     val vpnState by VpnController.uiState.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(if (initialOpenSettings) 1 else 0) }
+    var togglingAdGuard by remember { mutableStateOf(false) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -180,7 +183,26 @@ fun MainScreen(
                 VpnHomeTab(
                     settings = currentSettings,
                     vpnState = vpnState,
+                    adGuardBusy = togglingAdGuard,
                     onToggle = ::requestToggleVpn,
+                    onToggleAdGuard = {
+                        if (!togglingAdGuard) {
+                            togglingAdGuard = true
+                            val next = !currentSettings.adGuardDnsEnabled
+                            scope.launch {
+                                try {
+                                    when (val res = VpnController.setAdGuardDnsEnabled(context, next)) {
+                                        is VpnToggleResult.Failed -> snackbar.showSnackbar(res.message)
+                                        else -> snackbar.showSnackbar(
+                                            if (next) "AdGuard DNS включён (94.140.14.14)" else "AdGuard DNS выключен",
+                                        )
+                                    }
+                                } finally {
+                                    togglingAdGuard = false
+                                }
+                            }
+                        }
+                    },
                     onExtendTimer = {
                         scope.launch {
                             VpnController.extendAutoDisconnect(context, 30)
@@ -234,10 +256,52 @@ private fun PowerIcon(
 }
 
 @Composable
+private fun ShieldIcon(
+    color: Color,
+    checked: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val strokeWidth = 2.6.dp.toPx()
+
+        val shield = Path().apply {
+            moveTo(w * 0.50f, h * 0.08f)
+            lineTo(w * 0.86f, h * 0.22f)
+            lineTo(w * 0.86f, h * 0.50f)
+            cubicTo(w * 0.86f, h * 0.74f, w * 0.68f, h * 0.87f, w * 0.50f, h * 0.94f)
+            cubicTo(w * 0.32f, h * 0.87f, w * 0.14f, h * 0.74f, w * 0.14f, h * 0.50f)
+            lineTo(w * 0.14f, h * 0.22f)
+            close()
+        }
+        drawPath(
+            path = shield,
+            color = color,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        if (checked) {
+            val check = Path().apply {
+                moveTo(w * 0.34f, h * 0.52f)
+                lineTo(w * 0.46f, h * 0.64f)
+                lineTo(w * 0.68f, h * 0.39f)
+            }
+            drawPath(
+                path = check,
+                color = color,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+    }
+}
+
+@Composable
 private fun VpnHomeTab(
     settings: VpnSettings,
     vpnState: VpnUiState,
+    adGuardBusy: Boolean,
     onToggle: () -> Unit,
+    onToggleAdGuard: () -> Unit,
     onExtendTimer: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -248,7 +312,9 @@ private fun VpnHomeTab(
             delay(1_000)
         }
     }
-    val parsed = remember(settings.configText) { parseWireGuardConfig(settings.configText).getOrNull() }
+    val parsed = remember(settings.configText, settings.adGuardDnsEnabled) {
+        parseWireGuardConfig(settings.configText, settings.adGuardDnsEnabled).getOrNull()
+    }
 
     val accentColor = when (vpnState.state) {
         VpnConnectionState.CONNECTED -> Mint
@@ -377,6 +443,60 @@ private fun VpnHomeTab(
                 Button(modifier = Modifier.fillMaxWidth(), onClick = onOpenSettings) {
                     Text("Добавить конфиг WireGuard")
                 }
+            }
+        }
+
+        val adGuardColor = if (settings.adGuardDnsEnabled) Mint else Color(0xFF4B5563)
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .border(
+                    width = if (settings.adGuardDnsEnabled) 1.5.dp else 1.dp,
+                    color = if (settings.adGuardDnsEnabled) Mint.copy(alpha = 0.7f) else Color(0xFF30343B),
+                    shape = RoundedCornerShape(24.dp),
+                )
+                .clickable(enabled = !adGuardBusy && !vpnState.isBusy) { onToggleAdGuard() },
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = Graphite),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(adGuardColor.copy(alpha = 0.16f))
+                        .border(2.dp, adGuardColor, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (adGuardBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Mint, strokeWidth = 2.dp)
+                    } else {
+                        ShieldIcon(
+                            color = if (settings.adGuardDnsEnabled) Mint else Color.White,
+                            checked = settings.adGuardDnsEnabled,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("AdGuard · Блокировка рекламы", fontWeight = FontWeight.Bold)
+                    Text(
+                        if (settings.adGuardDnsEnabled) "Активна (DNS 94.140.14.14)" else "Выключена (DNS из конфига)",
+                        color = if (settings.adGuardDnsEnabled) Mint else Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Text(
+                    text = if (settings.adGuardDnsEnabled) "ВКЛ" else "ВЫКЛ",
+                    color = if (settings.adGuardDnsEnabled) Mint else Muted,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
         }
 
