@@ -1,5 +1,5 @@
 package com.mutya.ecodroid
 
-import com.mutya.ecodroid.widget.EcoFlowWidgetReceiver
+import com.mutya.ecodroid.widget.VpnWidgetReceiver
 
-class EcoDroidWidgetReceiver : EcoFlowWidgetReceiver()
+class EcoDroidWidgetReceiver : VpnWidgetReceiver()

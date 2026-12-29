@@ -1,15 +1,13 @@
 [versions]
 agp = "8.7.3"
 kotlin = "2.0.21"
-ksp = "2.0.21-1.0.28"
 composeBom = "2024.10.01"
 activityCompose = "1.9.3"
 glance = "1.1.1"
 okhttp = "4.12.0"
 serialization = "1.7.3"
-work = "2.9.1"
-room = "2.6.1"
 datastore = "1.1.1"
+wireguard = "1.0.20260102"
 junit = "4.13.2"
 
 [libraries]
@@ -20,11 +18,8 @@ androidx-compose-material3 = { module = "androidx.compose.material3:material3" }
 androidx-glance-appwidget = { module = "androidx.glance:glance-appwidget", version.ref = "glance" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
-androidx-work-runtime = { module = "androidx.work:work-runtime-ktx", version.ref = "work" }
-androidx-room-runtime = { module = "androidx.room:room-runtime", version.ref = "room" }
-androidx-room-ktx = { module = "androidx.room:room-ktx", version.ref = "room" }
-androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref = "room" }
 androidx-datastore-preferences = { module = "androidx.datastore:datastore-preferences", version.ref = "datastore" }
+wireguard-tunnel = { module = "com.wireguard.android:tunnel", version.ref = "wireguard" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]
@@ -32,4 +27,3 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
-ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
